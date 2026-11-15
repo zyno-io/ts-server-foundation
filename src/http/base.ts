@@ -348,9 +348,9 @@ function normalizeMethod(method: string | undefined): HttpMethod {
 }
 
 function normalizeIncomingHeaders(headers: IncomingMessage['headers']): Record<string, string | string[]> {
-    const result: Record<string, string | string[]> = {};
+    const result: Record<string, string | string[]> = Object.create(null);
     for (const [name, value] of Object.entries(headers)) {
-        if (value !== undefined) result[name] = value;
+        if (value !== undefined) Object.defineProperty(result, name, { value, writable: true, enumerable: true, configurable: true });
     }
     return result;
 }

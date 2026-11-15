@@ -417,19 +417,49 @@ function firstForwardedValue(value: string | undefined): string | undefined {
 }
 
 function createHeaderStore(headers: HttpHeaderInput, request: HttpRequest): HttpRequestHeaders {
-    const store = ((nextHeaders: HttpHeaderInput) => {
-        Object.assign(store, normalizeHeaders(nextHeaders));
+    // Header names are attacker-controlled, so they must never touch a function's own properties
+    // (`name`, `length`, `caller`, `arguments`) or an object prototype (`__proto__`, `constructor`).
+    // Values live on a null-prototype object; the callable proxy only exposes them.
+    const values: Record<string, string> = Object.create(null);
+    const assign = (input: HttpHeaderInput) => {
+        for (const [name, value] of Object.entries(normalizeHeaders(input))) defineHeader(values, name, value);
+    };
+    const target = ((nextHeaders: HttpHeaderInput) => {
+        assign(nextHeaders);
         return request;
     }) as HttpRequestHeaders;
-    Object.assign(store, normalizeHeaders(headers));
+    const store = new Proxy(target, {
+        get: (_target, name) => (typeof name === 'string' ? values[name] : undefined),
+        set: (_target, name, value) => {
+            if (typeof name !== 'string') return false;
+            defineHeader(values, name, String(value));
+            return true;
+        },
+        has: (_target, name) => typeof name === 'string' && name in values,
+        deleteProperty: (_target, name) => typeof name === 'string' && delete values[name],
+        ownKeys: () => Reflect.ownKeys(values),
+        getOwnPropertyDescriptor: (_target, name) =>
+            typeof name === 'string' && name in values ? { value: values[name], writable: true, enumerable: true, configurable: true } : undefined,
+        defineProperty: (_target, name, descriptor) => {
+            if (typeof name !== 'string' || !('value' in descriptor)) return false;
+            defineHeader(values, name, String(descriptor.value));
+            return true;
+        },
+        getPrototypeOf: () => null
+    });
+    assign(headers);
     return store;
 }
 
+function defineHeader(values: Record<string, string>, name: string, value: string): void {
+    Object.defineProperty(values, name, { value, writable: true, enumerable: true, configurable: true });
+}
+
 function normalizeHeaders(headers: HttpHeaderInput): Record<string, string> {
-    const normalized: Record<string, string> = {};
+    const normalized: Record<string, string> = Object.create(null);
     for (const [name, value] of Object.entries(headers)) {
         if (value === undefined) continue;
-        normalized[name.toLowerCase()] = Array.isArray(value) ? (value[0] ?? '') : String(value);
+        defineHeader(normalized, name.toLowerCase(), Array.isArray(value) ? (value[0] ?? '') : String(value));
     }
     return normalized;
 }
