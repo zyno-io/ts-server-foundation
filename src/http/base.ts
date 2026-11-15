@@ -24,6 +24,7 @@ import { HttpRouter } from './router';
 import { HttpRequestLogger, type HttpRequestLoggingOptions } from './request-logging';
 import { logDevConsoleAvailable, logServerListening, logStartupDetails } from './startup-logging';
 import { resolveStaticFilesOptions, serveStaticFile, type ResolvedStaticFilesOptions, type StaticFilesOptions } from './static-files';
+import { findAmbiguousRequestPath } from './request-path';
 import { installUpgradeClaimHandling, type HttpUpgradeHandler } from './upgrade';
 
 export interface HttpServerRuntimeOptions<C extends BaseAppConfig = BaseAppConfig> {
@@ -96,6 +97,14 @@ export class HttpServerRuntime<C extends BaseAppConfig = BaseAppConfig> {
         let observedResponse = response;
         let observedError: unknown;
         const runRequest = async () => {
+            if (this.options.config.HTTP_STRICT_REQUEST_PATH !== false) {
+                const ambiguity = findAmbiguousRequestPath(request.url, request.path);
+                if (ambiguity) {
+                    response.writeHead(400, { 'content-type': 'application/json' });
+                    response.end(JSON.stringify({ error: ambiguity }));
+                    return response;
+                }
+            }
             if (handleCorsPreflight(request, response, this.corsOptions)) return response;
             prepareCorsResponseHeaders(request, response, this.corsOptions);
             applyCorsResponseHeaders(request, response, this.corsOptions);
