@@ -6,8 +6,17 @@ import { getCurrentApp } from '../app';
 import { assertSafeTimerMs, MAX_SAFE_TIMER_MS, uuid7 } from '../helpers';
 import { withLoggerContext } from '../services';
 import { getTraceContext, withRemoteSpan, withSpan } from '../telemetry';
-import { byteStreamDestroyReason, IByteStream, SrpcByteStream } from './SrpcByteStream';
-import { canonicalSrpcAuth, srpcQueryMetadata } from './handshake';
+import {
+    byteStreamDestroyReason,
+    ByteStreamFlowControlCapability,
+    ByteStreamFlowControlConfirmation,
+    decodeByteStreamCredit,
+    encodeByteStreamCredit,
+    IByteStream,
+    SrpcByteStream,
+    SrpcCapabilitiesHeader
+} from './SrpcByteStream';
+import { canonicalSrpcAuth, normalizeSrpcCapabilities, srpcQueryMetadata } from './handshake';
 import {
     BaseMessage,
     HandlerRequestData,
@@ -61,6 +70,11 @@ export interface SrpcClientOptions {
     tls?: Required<Pick<import('node:tls').ConnectionOptions, 'ca' | 'cert' | 'key'>>;
     /** Advertise support for associating byte-stream senders with a handler request. */
     senderAnnouncements?: boolean;
+    /**
+     * Advertise credit-based byte-stream flow control. It is used only when the server confirms it during the
+     * WebSocket upgrade; otherwise the connection keeps the legacy behavior. Defaults to true.
+     */
+    byteStreamFlowControl?: boolean;
     maxPendingRequests?: number;
     maxPendingRequestBytes?: number;
     maxInFlightServerRequests?: number;
@@ -95,6 +109,8 @@ const DefaultConnectTimeoutMs = 60_000;
 const DefaultLateReplyTombstoneTtlMs = 60_000;
 const MaxLateReplyTombstones = 256;
 const MaxByteStreamId = 0x7fffffff;
+// Flow-controlled receivers buffer at most one window each, so only the aggregate needs a last-resort cap.
+const MaxFlowControlledByteStreamBytes = 64 * 1024 * 1024;
 const MaxBackpressuredByteStreams = 1_024;
 
 interface HandlerPressureState {
@@ -131,6 +147,8 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
     private streamId = '';
     private enableReconnect: boolean;
     private senderAnnouncements: boolean;
+    private byteStreamFlowControl: boolean;
+    private readonly flowControlOffered = new Set<number>();
     private generation = 0;
     private readonly handlerPressureByGeneration = new Map<number, HandlerPressureState>();
     private readonly requestAcknowledgmentsByGeneration = new Map<number, Set<ReturnType<typeof setTimeout>>>();
@@ -201,6 +219,7 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
         }
         this.enableReconnect = clientOptions?.enableReconnect !== false;
         this.senderAnnouncements = clientOptions?.senderAnnouncements !== false;
+        this.byteStreamFlowControl = clientOptions?.byteStreamFlowControl !== false;
     }
 
     connect(options?: { supersede?: boolean }): Promise<void> {
@@ -265,6 +284,14 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
             ws.close();
         }, this.connectTimeoutMs);
 
+        ws.once('upgrade', response => {
+            if (!this.byteStreamFlowControl || !this.isCurrent(ws, generation)) return;
+            const confirmed = String(response.headers[SrpcCapabilitiesHeader] ?? '')
+                .split(',')
+                .map(capability => capability.trim());
+            const transport = this.byteStreamsByGeneration.get(generation);
+            if (transport && confirmed.includes(ByteStreamFlowControlCapability)) this.flowControlOffered.add(generation);
+        });
         ws.once('open', () => this.logger.debug('SRPC WebSocket connection opened; waiting for handshake', { srpc: this.logData() }));
         ws.once('message', data => this.handleInitialHandshake(ws, generation, data, clearConnectTimeout));
         ws.on('close', (code, reason) => this.handleClose(ws, generation, code, reason, clearConnectTimeout));
@@ -493,6 +520,8 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
         if (!this.isConnected && !isActivating) return;
 
         if (message.byteStreamOperation) {
+            if (this.byteStreamsByGeneration?.get(generation)?.flowControl && this.applyByteStreamCredit(generation, message.byteStreamOperation))
+                return;
             if (!this.validRemoteByteStreamOperation(message.byteStreamOperation)) {
                 this.logger.warn('SRPC client received an invalid byte-stream operation', { srpc: this.logData() });
                 this.closeGenerationWithError(ws, generation, 'badArg', 'Invalid byte stream ID');
@@ -545,8 +574,33 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
         }
     }
 
+    /** Applies a flow-control credit: a 4-byte write to a stream ID owned by this client's senders (odd IDs). */
+    private applyByteStreamCredit(generation: number, op: NonNullable<TServerOutput['byteStreamOperation']>): boolean {
+        if (op.write == null || !isPlainObject(op.write) || !(op.write.chunk instanceof Uint8Array)) return false;
+        if (typeof op.streamId !== 'number' || !Number.isSafeInteger(op.streamId) || op.streamId <= 0 || op.streamId > MaxByteStreamId) return false;
+        if (op.streamId % 2 === 0) return false;
+        const credit = decodeByteStreamCredit(op.write.chunk);
+        if (credit === undefined) return false;
+        const transport = this.byteStreamsByGeneration.get(generation);
+        if (transport) SrpcByteStream.grantSender({ byteStream: transport }, op.streamId, credit);
+        return true;
+    }
+
     private handleByteStreamOperation(generation: number, op: NonNullable<TServerOutput['byteStreamOperation']>): void {
         if (op.destroy != null && SrpcByteStream.consumeTerminalSender(this, op.streamId)) return;
+        if (op.write != null && this.byteStreamsByGeneration?.get(generation)?.flowControl) {
+            SrpcByteStream.writeReceiver(this, op.streamId, op.write.chunk);
+            this.updateByteStreamBufferedBytes(generation, op.streamId, SrpcByteStream.getReceiverBufferedBytes(this, op.streamId));
+            const state = this.getByteStreamPressureState(generation);
+            if (this.totalByteStreamBufferedBytes(state) > MaxFlowControlledByteStreamBytes) {
+                this.logger?.warn('SRPC client byte-stream buffer limit exceeded', {
+                    srpc: { ...this.logData(), byteStreamId: op.streamId, bufferedBytes: this.totalByteStreamBufferedBytes(state) }
+                });
+                SrpcByteStream.abortReceiver(this, op.streamId, new Error('Too many buffered SRPC byte stream bytes'));
+                this.clearByteStreamPressure(generation, op.streamId);
+            }
+            return;
+        }
         if (op.write != null) {
             const state = this.getByteStreamPressureState(generation);
             const wasBackpressured = state.backpressured.has(op.streamId);
@@ -697,7 +751,10 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
         const url = new URL(baseUri);
         if (tls && url.protocol !== 'wss:') throw new Error('SRPC client certificates require a wss: URL');
         const appId = this.clientOptions?.appId;
-        const capabilities = this.senderAnnouncements ? 'sender-announcements' : '';
+        const capabilities = normalizeSrpcCapabilities([
+            this.senderAnnouncements ? 'sender-announcements' : '',
+            this.byteStreamFlowControl ? ByteStreamFlowControlCapability : ''
+        ].join(','));
         const metadata = srpcQueryMetadata(
             Object.fromEntries(Object.entries(this.clientMeta ?? {}).map(([key, value]) => [key, String(value)])),
             true
@@ -844,7 +901,20 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
         return {
             parentStreamId: streamId,
             remoteSenderIdParity: 0,
+            enforceFlowControlWindow: false,
+            // Confirm lazily, on first byte-stream use: codecs without byteStreamOperation cannot carry the frame.
+            activateFlowControl: () => {
+                const transport = this.byteStreamsByGeneration.get(generation);
+                if (!transport || !this.flowControlOffered.delete(generation)) return;
+                transport.flowControl = true;
+                this.writeMessage(
+                    { byteStreamOperation: { streamId: 0, write: { chunk: new Uint8Array(ByteStreamFlowControlConfirmation) } } } as TClientInput,
+                    generation
+                );
+            },
             receiverBufferChanged: (streamId, bufferedBytes) => this.updateByteStreamBufferedBytes(generation, streamId, bufferedBytes),
+            sendCredit: (streamId, bytes) =>
+                this.writeMessage({ byteStreamOperation: { streamId, write: { chunk: encodeByteStreamCredit(bytes) } } } as TClientInput, generation),
             logDebug: (message, data) => this.logger?.debug(message, { srpc: { clientId: this.clientId, streamId, generation, ...data } }),
             write: (streamId, chunk) =>
                 this.writeMessageAsync(

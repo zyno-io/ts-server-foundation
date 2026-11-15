@@ -8,7 +8,15 @@ import { assertSafeTimerMs, MAX_SAFE_TIMER_MS, uuid7 } from '../helpers';
 import { HttpError } from '../http';
 import { withLoggerContext } from '../services';
 import { getTraceContext, withRemoteSpan, withSpan } from '../telemetry';
-import { byteStreamDestroyReason, SrpcByteStream } from './SrpcByteStream';
+import {
+    byteStreamDestroyReason,
+    ByteStreamFlowControlCapability,
+    isByteStreamFlowControlConfirmation,
+    decodeByteStreamCredit,
+    encodeByteStreamCredit,
+    SrpcByteStream,
+    SrpcCapabilitiesHeader
+} from './SrpcByteStream';
 import { canonicalSrpcAuth, parseSrpcHandshake, type SrpcHandshake } from './handshake';
 import { notifySrpcObservers } from './observer';
 import {
@@ -67,6 +75,8 @@ const DefaultMaxClientMetadataBytes = 64 * 1024;
 const DefaultMaxAuthReplayPrincipals = 256;
 const MaxBackpressuredByteStreamsPerStream = 1_024;
 const MaxBackpressuredByteStreamBytesPerStream = DefaultMaxBufferedBytes;
+// Flow-controlled receivers buffer at most one window each, so only the aggregate across a connection needs a cap.
+const MaxFlowControlledByteStreamBytesPerStream = 64 * 1024 * 1024;
 const MaxByteStreamId = 0x7fffffff;
 const MaxAuthReplayNoncesPerPrincipal = 256;
 
@@ -139,6 +149,12 @@ export class SrpcServer<
         this.logger = options.logger;
         this.wsServer = new WebSocket.Server({ noServer: true, maxPayload: this.maxMessageBytes });
         this.wsServer.on('connection', (ws, request) => this.attachConnection(ws, request));
+        this.wsServer.on('headers', (headers, request) => {
+            const info = (request as IncomingMessage & { [StreamInfoSymbol]?: StreamInfo })[StreamInfoSymbol];
+            if (this.byteStreamFlowControlSupported && info?.capabilities?.has(ByteStreamFlowControlCapability)) {
+                headers.push(`${SrpcCapabilitiesHeader}: ${ByteStreamFlowControlCapability}`);
+            }
+        });
 
         if (options.httpServer) {
             const handler = installWebSocketUpgradeHandler({
@@ -369,6 +385,12 @@ export class SrpcServer<
                             destroy: { error: byteStreamDestroyReason(error) }
                         }
                     } as TServerOutput),
+                // Enabled only when the client confirms it saw our upgrade header (see confirmByteStreamFlowControl).
+                flowControl: false,
+                sendCredit: (substreamId, bytes) =>
+                    this.writeToStream(stream, {
+                        byteStreamOperation: { streamId: substreamId, write: { chunk: encodeByteStreamCredit(bytes) } }
+                    } as TServerOutput),
                 receiverBufferChanged: (substreamId, bufferedBytes) => {
                     this.updateByteStreamBufferedBytes(stream, substreamId, bufferedBytes);
                 },
@@ -527,6 +549,8 @@ export class SrpcServer<
         }
 
         if (data.byteStreamOperation) {
+            if (this.confirmByteStreamFlowControl(stream, data.byteStreamOperation)) return;
+            if (stream.byteStream.flowControl && this.applyByteStreamCredit(stream, data.byteStreamOperation)) return;
             if (!this.validRemoteByteStreamOperation(stream, data.byteStreamOperation)) {
                 this.closeStreamWithError(stream, 'badArg', 'Invalid byte stream ID');
                 return;
@@ -640,13 +664,55 @@ export class SrpcServer<
         for (const message of pending) this.handleStreamDataReceived(stream, message.data, message.retainedBytes);
     }
 
+    /**
+     * Whether this server may negotiate byte-stream flow control. Servers that relay byte streams through
+     * transports without credits (the mesh server) override this to return false.
+     */
+    protected get byteStreamFlowControlSupported(): boolean {
+        return this.options.byteStreamFlowControl !== false;
+    }
+
+    private confirmByteStreamFlowControl(stream: SrpcStream<TMeta>, op: NonNullable<TClientOutput['byteStreamOperation']>): boolean {
+        if (op.write == null || !isPlainObject(op.write) || !(op.write.chunk instanceof Uint8Array)) return false;
+        if (!isByteStreamFlowControlConfirmation(op.streamId, op.write.chunk)) return false;
+        if (!this.byteStreamFlowControlSupported || !stream.capabilities?.has(ByteStreamFlowControlCapability)) return false;
+        stream.byteStream.flowControl = true;
+        return true;
+    }
+
+    /**
+     * A flow-controlled receiver returns window by writing a 4-byte credit to the sender's stream ID. Senders
+     * own even IDs on the server, so a write to one can never be data. Returns false for any other frame.
+     */
+    private applyByteStreamCredit(stream: SrpcStream<TMeta>, op: NonNullable<TClientOutput['byteStreamOperation']>): boolean {
+        if (op.write == null || !isPlainObject(op.write) || !(op.write.chunk instanceof Uint8Array)) return false;
+        if (typeof op.streamId !== 'number' || !Number.isSafeInteger(op.streamId) || op.streamId <= 0 || op.streamId > MaxByteStreamId) return false;
+        if (op.streamId % 2 === 1) return false;
+        const credit = decodeByteStreamCredit(op.write.chunk);
+        if (credit === undefined) return false;
+        SrpcByteStream.grantSender(stream, op.streamId, credit);
+        return true;
+    }
+
     protected handleByteSubstreamOperation(
         stream: SrpcStream<TMeta>,
         op: NonNullable<TClientOutput['byteStreamOperation']>,
         requestId?: string
     ): void {
         if (op.destroy != null && SrpcByteStream.consumeTerminalSender(stream, op.streamId)) return;
-        if (op.write != null) {
+        if (op.write != null && stream.byteStream.flowControl) {
+            // Each receiver enforces its own window and destroys only its own stream on a violation, so the
+            // legacy two-strike and aggregate aborts do not apply. Cap the aggregate only as a last resort.
+            SrpcByteStream.writeReceiver(stream, op.streamId, op.write.chunk);
+            this.updateByteStreamBufferedBytes(stream, op.streamId, SrpcByteStream.getReceiverBufferedBytes(stream, op.streamId));
+            if (this.totalBackpressuredByteStreamBytes(stream) > MaxFlowControlledByteStreamBytesPerStream) {
+                this.logger?.warn('SRPC stream byte-stream buffer limit exceeded', {
+                    srpc: { ...streamLogData(stream), byteStreamId: op.streamId, bufferedBytes: this.totalBackpressuredByteStreamBytes(stream) }
+                });
+                SrpcByteStream.abortReceiver(stream, op.streamId, new Error('Too many buffered SRPC byte stream bytes'));
+                this.clearByteStreamState(stream, op.streamId);
+            }
+        } else if (op.write != null) {
             const backpressured = this.backpressuredByteStreams.get(stream);
             const wasBackpressured = backpressured?.has(op.streamId) ?? false;
             const hasReceiver = SrpcByteStream.hasReceiver(stream, op.streamId);

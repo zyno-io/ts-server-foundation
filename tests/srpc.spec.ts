@@ -53,6 +53,7 @@ import {
 import { DevConsoleClientMessage, DevConsoleServerMessage, PingPong, PingPongType } from '../src/devconsole/generated/devconsole';
 import { LegacyEnvelope } from './fixtures/generated/srpc-legacy';
 import { restoreProcessEnv } from './environment';
+import { ByteStreamFlowControlWindowBytes, decodeByteStreamCredit, encodeByteStreamCredit } from '../src/srpc/SrpcByteStream';
 
 const originalEnv = { ...process.env };
 const secret = 'srpc-test-secret';
@@ -1817,7 +1818,13 @@ describe('srpc', () => {
         const release = deferred<void>();
         const messages: SrpcObservation[] = [];
         const unregister = registerSrpcObserver(entry => {
-            if (entry.type === 'message' && entry.stream.clientId === 'notification-client' && !entry.data.pingPong) messages.push(entry);
+            if (
+                entry.type === 'message' &&
+                entry.stream.clientId === 'notification-client' &&
+                !entry.data.pingPong &&
+                !entry.data.byteStreamOperation
+            )
+                messages.push(entry);
         });
         let instances = 0;
         class ChangedHandler {
@@ -1894,7 +1901,13 @@ describe('srpc', () => {
         harness.server.registerMessageHandler('uEcho', (_stream, data) => ({ message: data.message }));
         const messages: BaseMessage[] = [];
         const unregister = registerSrpcObserver(entry => {
-            if (entry.type === 'message' && entry.stream.clientId === 'notification-errors' && !entry.data.pingPong) messages.push(entry.data);
+            if (
+                entry.type === 'message' &&
+                entry.stream.clientId === 'notification-errors' &&
+                !entry.data.pingPong &&
+                !entry.data.byteStreamOperation
+            )
+                messages.push(entry.data);
         });
         try {
             await client.connect();
@@ -2805,6 +2818,331 @@ describe('srpc', () => {
         } finally {
             await harness.close();
         }
+    });
+
+    describe('byte-stream flow control', () => {
+        const MiB = 1024 * 1024;
+
+        // Writes `total` bytes of a position-dependent pattern, honouring writable backpressure.
+        async function writePattern(sender: SrpcByteStream, total: number, chunkBytes = 64 * 1024): Promise<void> {
+            for (let offset = 0; offset < total; offset += chunkBytes) {
+                const chunk = Buffer.alloc(Math.min(chunkBytes, total - offset));
+                for (let i = 0; i < chunk.length; i++) chunk[i] = (offset + i) % 251;
+                if (!sender.write(chunk)) await once(sender, 'drain');
+            }
+            sender.end();
+        }
+
+        function verifyPattern(received: Buffer[]): { bytes: number; intact: boolean } {
+            let offset = 0;
+            let intact = true;
+            for (const chunk of received) {
+                for (let i = 0; i < chunk.length && intact; i++) if (chunk[i] !== (offset + i) % 251) intact = false;
+                offset += chunk.length;
+            }
+            return { bytes: offset, intact };
+        }
+
+        function pauseUntil(
+            receiver: SrpcByteStream,
+            resume: Promise<void>,
+            maxBuffered: { value: number }
+        ): Promise<{ bytes: number; intact: boolean }> {
+            const chunks: Buffer[] = [];
+            const sampler = setInterval(() => (maxBuffered.value = Math.max(maxBuffered.value, receiver.readableLength)), 5);
+            return resume.then(async () => {
+                clearInterval(sampler);
+                for await (const chunk of receiver) chunks.push(Buffer.from(chunk as Buffer));
+                return verifyPattern(chunks);
+            });
+        }
+
+        it('negotiates through the upgrade response and falls back when either side opts out', async () => {
+            for (const [serverEnabled, clientEnabled, expected] of [
+                [true, true, true],
+                [false, true, false],
+                [true, false, false]
+            ] as const) {
+                const harness = await createHarness({ byteStreamFlowControl: serverEnabled });
+                const client = harness.createClient(`negotiate-${serverEnabled}-${clientEnabled}`, {}, secret, {
+                    byteStreamFlowControl: clientEnabled
+                });
+                try {
+                    await client.connect();
+                    // Negotiation is confirmed lazily, on first byte-stream use.
+                    SrpcByteStream.createSender(client).destroy();
+                    await delay(50); // the server enables flow control when it processes the client's confirmation frame
+                    const stream = (await harness.server.resolveClient(`negotiate-${serverEnabled}-${clientEnabled}`)) as SrpcStream;
+                    assert.equal(client.byteStream.flowControl === true, expected);
+                    assert.equal(stream.byteStream.flowControl === true, expected);
+                    assert.equal(stream.capabilities?.has('byte-stream-flow-control') ?? false, clientEnabled);
+                } finally {
+                    await harness.close();
+                }
+            }
+        });
+
+        it('lets a slow client-to-server consumer stall only its own stream while the connection and other streams proceed', async () => {
+            const harness = await createHarness();
+            const releaseSlow = deferred<void>();
+            const maxBuffered = { value: 0 };
+            let slowResult: Promise<{ bytes: number; intact: boolean }> | undefined;
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                if (data.filename === 'slow.bin') {
+                    slowResult = pauseUntil(receiver, releaseSlow.promise, maxBuffered);
+                    const result = await slowResult;
+                    return { bytesReceived: result.intact ? result.bytes : -1 };
+                }
+                const result = verifyPattern([...(await collectChunks(receiver))]);
+                return { bytesReceived: result.intact ? result.bytes : -1 };
+            });
+            harness.server.registerMessageHandler('uEcho', async (_stream, data) => ({ message: data.message }));
+            const client = harness.createClient('flow-slow-upload');
+            try {
+                await client.connect();
+                SrpcByteStream.createSender(client).destroy(); // confirms flow control on first byte-stream use
+                await delay(50);
+                const stream = (await harness.server.resolveClient('flow-slow-upload')) as SrpcStream;
+                assert.equal(stream.byteStream.flowControl, true);
+
+                const total = 24 * MiB; // three times the legacy per-connection abort threshold
+                const slowSender = SrpcByteStream.createSender(client);
+                const slowUpload = client.invoke('uUpload', { streamId: slowSender.id, filename: 'slow.bin' }, 60_000);
+                const slowWrite = writePattern(slowSender, total);
+
+                // While the slow receiver is not reading, the connection stays healthy and another stream completes.
+                await delay(300);
+                assert.deepEqual(await client.invoke('uEcho', { message: 'still alive' }), { message: 'still alive' });
+                const fastSender = SrpcByteStream.createSender(client);
+                const fastUpload = client.invoke('uUpload', { streamId: fastSender.id, filename: 'fast.bin' }, 30_000);
+                await writePattern(fastSender, 4 * MiB);
+                assert.deepEqual(await fastUpload, { bytesReceived: 4 * MiB });
+                assert.equal(client.isConnected, true);
+                assert.equal(stream.connected, true);
+                assert.ok(slowSender.writableLength > 0 || slowSender.writableNeedDrain, 'sender must be held back by the receiver window');
+
+                releaseSlow.resolve();
+                assert.deepEqual(await slowUpload, { bytesReceived: total });
+                await slowWrite;
+                assert.ok(maxBuffered.value <= ByteStreamFlowControlWindowBytes, `receiver buffered ${maxBuffered.value} bytes`);
+                assert.equal(client.isConnected, true);
+                assert.equal(stream.connected, true);
+            } finally {
+                releaseSlow.resolve();
+                await harness.close();
+            }
+        });
+
+        it('lets a slow client consume a server-to-client stream without disturbing the connection', async () => {
+            const harness = await createHarness();
+            const total = 20 * MiB;
+            harness.server.registerMessageHandler('uDownload', (stream, _data) => {
+                const sender = SrpcByteStream.createSender(stream);
+                void writePattern(sender, total);
+                return { streamId: sender.id, bytesTotal: total };
+            });
+            harness.server.registerMessageHandler('uEcho', async (_stream, data) => ({ message: data.message }));
+            const client = harness.createClient('flow-slow-download');
+            try {
+                await client.connect();
+                SrpcByteStream.createSender(client).destroy(); // confirms flow control on first byte-stream use
+                await delay(50);
+                const download = await client.invoke('uDownload', { filename: 'big' });
+                const receiver = SrpcByteStream.createReceiver(client, download.streamId);
+                const maxBuffered = { value: 0 };
+                const release = deferred<void>();
+                const result = pauseUntil(receiver, release.promise, maxBuffered);
+                await delay(300);
+                assert.deepEqual(await client.invoke('uEcho', { message: 'ok' }), { message: 'ok' });
+                assert.equal(client.isConnected, true);
+                release.resolve();
+                assert.deepEqual(await result, { bytes: total, intact: true });
+                assert.ok(maxBuffered.value <= ByteStreamFlowControlWindowBytes, `receiver buffered ${maxBuffered.value} bytes`);
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('destroys only the offending stream when a sender ignores the window', async () => {
+            const harness = await createHarness();
+            const release = deferred<void>();
+            const outcomes: string[] = [];
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                receiver.on('error', error => outcomes.push(error.message));
+                await release.promise;
+                return { bytesReceived: 0 };
+            });
+            harness.server.registerMessageHandler('uEcho', async (_stream, data) => ({ message: data.message }));
+            const client = harness.createClient('flow-violation');
+            try {
+                await client.connect();
+                await delay(50);
+                const stream = (await harness.server.resolveClient('flow-violation')) as SrpcStream;
+                const sender = SrpcByteStream.createSender(client);
+                sender.on('error', () => {});
+                (sender as unknown as { credits: number }).credits = Number.MAX_SAFE_INTEGER;
+                const upload = client.invoke('uUpload', { streamId: sender.id, filename: 'rogue.bin' }, 10_000);
+                upload.catch(() => {});
+                sender.write(Buffer.alloc(ByteStreamFlowControlWindowBytes * 3, 1));
+                await delay(300);
+                assert.ok(
+                    outcomes.some(message => /flow-control window/.test(message)),
+                    `outcomes: ${outcomes.join(',')}`
+                );
+                assert.equal(client.isConnected, true);
+                assert.equal(stream.connected, true);
+                assert.deepEqual(await client.invoke('uEcho', { message: 'alive' }), { message: 'alive' });
+                release.resolve();
+            } finally {
+                release.resolve();
+                await harness.close();
+            }
+        });
+
+        it('keeps the legacy behavior for peers that did not negotiate flow control', async () => {
+            const harness = await createHarness();
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                const body = await collectByteStream(receiver);
+                return { bytesReceived: body.length };
+            });
+            const client = harness.createClient('flow-legacy', {}, secret, { byteStreamFlowControl: false });
+            try {
+                await client.connect();
+                const stream = (await harness.server.resolveClient('flow-legacy')) as SrpcStream;
+                assert.equal(client.byteStream.flowControl ?? false, false);
+                assert.equal(stream.byteStream.flowControl ?? false, false);
+                const sender = SrpcByteStream.createSender(client);
+                const upload = client.invoke('uUpload', { streamId: sender.id, filename: 'legacy.bin' });
+                await writePattern(sender, 2 * MiB);
+                assert.deepEqual(await upload, { bytesReceived: 2 * MiB });
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('falls back to legacy mode on both sides when the upgrade confirmation never reaches the client', async () => {
+            const harness = await createHarness();
+            (harness.server as any).wsServer.removeAllListeners('headers');
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                const result = verifyPattern(await collectChunks(receiver));
+                return { bytesReceived: result.intact ? result.bytes : -1 };
+            });
+            harness.server.registerMessageHandler('uDownload', (stream, _data) => {
+                const sender = SrpcByteStream.createSender(stream);
+                void writePattern(sender, 2 * MiB);
+                return { streamId: sender.id, bytesTotal: 2 * MiB };
+            });
+            const client = harness.createClient('flow-no-header');
+            try {
+                await client.connect();
+                const stream = (await harness.server.resolveClient('flow-no-header')) as SrpcStream;
+                assert.equal(client.byteStream.flowControl ?? false, false);
+                assert.equal(stream.byteStream.flowControl, false);
+                const sender = SrpcByteStream.createSender(client);
+                const upload = client.invoke('uUpload', { streamId: sender.id, filename: 'a' }, 20_000);
+                await writePattern(sender, 2 * MiB);
+                assert.deepEqual(await upload, { bytesReceived: 2 * MiB });
+                const download = await client.invoke('uDownload', { filename: 'b' });
+                const result = verifyPattern(await collectChunks(SrpcByteStream.createReceiver(client, download.streamId)));
+                assert.deepEqual(result, { bytes: 2 * MiB, intact: true });
+                assert.equal(client.isConnected, true);
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('lets a reader request more than the window with read(n)', async () => {
+            const harness = await createHarness();
+            const got = deferred<number>();
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                let bytes = 0;
+                receiver.on('readable', () => {
+                    for (let chunk = receiver.read(512 * 1024); chunk; chunk = receiver.read(512 * 1024)) bytes += chunk.length;
+                });
+                await once(receiver, 'end');
+                got.resolve(bytes);
+                return { bytesReceived: bytes };
+            });
+            const client = harness.createClient('flow-big-read');
+            try {
+                await client.connect();
+                const sender = SrpcByteStream.createSender(client);
+                const upload = client.invoke('uUpload', { streamId: sender.id, filename: 'big-read' }, 20_000);
+                await writePattern(sender, 2 * MiB);
+                assert.deepEqual(await upload, { bytesReceived: 2 * MiB });
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('settles write callbacks when a sender is destroyed while waiting for credit', async () => {
+            const harness = await createHarness();
+            harness.server.registerMessageHandler('uUpload', async () => {
+                await delay(5_000);
+                return { bytesReceived: 0 };
+            });
+            const client = harness.createClient('flow-destroy-waiting');
+            try {
+                await client.connect();
+                const sender = SrpcByteStream.createSender(client);
+                sender.on('error', () => {});
+                void client.invoke('uUpload', { streamId: sender.id, filename: 'x' }, 10_000).catch(() => {});
+                const callbacks: Array<Error | null | undefined> = [];
+                // No receiver is attached, so credit runs out after one window and the later writes queue.
+                sender.write(Buffer.alloc(ByteStreamFlowControlWindowBytes * 2), error => callbacks.push(error));
+                sender.write(Buffer.alloc(10), error => callbacks.push(error));
+                await delay(200);
+                sender.destroy(new Error('stop'));
+                await delay(100);
+                assert.equal(callbacks.length, 2, 'both write callbacks must fire');
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('releases senders whose pending receiver overflowed before the handler attached it', async () => {
+            const harness = await createHarness();
+            harness.server.registerMessageHandler('uUpload', async (stream, data) => {
+                await delay(800);
+                const receiver = SrpcByteStream.createReceiver(stream, data.streamId);
+                receiver.on('error', () => {});
+                receiver.resume();
+                return { bytesReceived: 0 };
+            });
+            const client = harness.createClient('flow-pending-overflow');
+            try {
+                await client.connect();
+                const senders: SrpcByteStream[] = [];
+                for (let i = 0; i < 12; i++) {
+                    const sender = SrpcByteStream.createSender(client);
+                    sender.on('error', () => {});
+                    void client.invoke('uUpload', { streamId: sender.id, filename: `p${i}` }, 10_000).catch(() => {});
+                    sender.write(Buffer.alloc(ByteStreamFlowControlWindowBytes * 2));
+                    senders.push(sender);
+                }
+                await delay(2_000);
+                const destroyed = senders.filter(sender => sender.destroyed).length;
+                assert.ok(destroyed > 0, 'overflowed pending receivers must destroy their senders');
+                for (const sender of senders) {
+                    assert.ok(sender.destroyed || sender.writableLength === 0, 'a sender is stuck waiting for credit that will never arrive');
+                }
+                assert.equal(client.isConnected, true);
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('encodes credit frames as four big-endian bytes', () => {
+            assert.deepEqual([...encodeByteStreamCredit(0x01020304)], [1, 2, 3, 4]);
+            assert.equal(decodeByteStreamCredit(encodeByteStreamCredit(65536)), 65536);
+            assert.equal(decodeByteStreamCredit(new Uint8Array(3)), undefined);
+            assert.equal(decodeByteStreamCredit(new Uint8Array()), undefined);
+        });
     });
 
     it('accepts raw v3 WebSocket clients using canonical signed query auth', async () => {
@@ -3959,7 +4297,7 @@ describe('srpc', () => {
                 'canonical-order',
                 { ä: 'last', z: 'first' },
                 secret,
-                { enableReconnect: false, authAudience: 'srpc-workers' }
+                { enableReconnect: false, authAudience: 'srpc-workers', byteStreamFlowControl: false }
             );
             (signer as any).streamId = randomUUID();
             const signedUrl = new URL((signer as any).generateWsUrl());
@@ -4221,6 +4559,12 @@ function closeHttpServer(server: ReturnType<typeof createServer>): Promise<void>
             else resolve();
         });
     });
+}
+
+async function collectChunks(stream: SrpcByteStream): Promise<Buffer[]> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk as Buffer));
+    return chunks;
 }
 
 async function collectByteStream(stream: SrpcByteStream): Promise<Buffer> {

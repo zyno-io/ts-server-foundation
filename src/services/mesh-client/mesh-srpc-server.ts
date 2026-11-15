@@ -1648,6 +1648,11 @@ export class MeshSrpcServer<
         super.close();
     }
 
+    // Client byte streams are relayed over reserved sender IDs that have no local sender to receive credits.
+    protected override get byteStreamFlowControlSupported(): boolean {
+        return false;
+    }
+
     protected override handleByteSubstreamOperation(
         stream: SrpcStream<TMeta>,
         operation: NonNullable<TClientOutput['byteStreamOperation']>,

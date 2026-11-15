@@ -1,4 +1,4 @@
-export { SrpcByteStream } from './SrpcByteStream';
+export { ByteStreamFlowControlCapability, ByteStreamFlowControlWindowBytes, SrpcByteStream } from './SrpcByteStream';
 export type { IByteStream, IByteStreamable } from './SrpcByteStream';
 export type { ISrpcClientOptions, SrpcClientOptions } from './SrpcClient';
 export { SrpcClient, SrpcConflictError } from './SrpcClient';

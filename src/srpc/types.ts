@@ -244,6 +244,12 @@ export interface ISrpcServerOptions<TClientOutput extends BaseMessage, TServerOu
      */
     defaultUnspecifiedProtocolVersion?: 1 | 2 | 3;
     logTraffic?: SrpcTrafficLogging;
+    /**
+     * Negotiate credit-based byte-stream flow control with clients that advertise it, so a slow
+     * receiver stalls only its own sender. Peers that do not advertise it keep the legacy behavior
+     * (the receiver aborts a stream once too many bytes are buffered). Defaults to true.
+     */
+    byteStreamFlowControl?: boolean;
     httpServer?: import('node:http').Server;
     /**
      * Authenticate with the client certificate on an HTTPS listener configured for mTLS.

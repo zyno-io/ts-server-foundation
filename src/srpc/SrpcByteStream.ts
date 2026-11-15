@@ -11,6 +11,7 @@ interface IByteStreamInfo {
     pendingReceiverBytes: number;
     pendingReceiverChunkBytes: number;
     terminalSenders: Map<number, number>;
+    transport?: IByteStream;
 }
 
 interface IPendingReceiver {
@@ -40,6 +41,57 @@ export interface IByteStream {
     logDebug?(message: string, data?: Record<string, unknown>): void;
     /** Parity owned by senders on the remote endpoint. */
     remoteSenderIdParity?: 0 | 1;
+    /**
+     * True when both peers negotiated credit-based flow control. Senders then stop at their window until
+     * the receiver returns credits through `sendCredit`, so a slow reader only slows its own stream.
+     */
+    flowControl?: boolean;
+    /**
+     * Whether receivers on this transport destroy a stream whose sender exceeds its window. Defaults to true.
+     * A client cannot know whether a server-created stream started before the server enabled flow control, so
+     * it relies on its aggregate buffer cap instead.
+     */
+    enforceFlowControlWindow?: boolean;
+    /** Called before a stream reads `flowControl`, letting a transport finish a deferred negotiation step. */
+    activateFlowControl?(): void;
+    /** Returns `bytes` of window to the remote sender of `streamId`. Required when `flowControl` is set. */
+    sendCredit?(streamId: number, bytes: number): boolean | void | Promise<boolean | void>;
+}
+
+/** Capability advertised by clients and servers that implement byte-stream flow control. */
+export const ByteStreamFlowControlCapability = 'byte-stream-flow-control';
+
+/**
+ * Sent once by a client (as a `write` frame on stream ID 0) after it saw the server confirm the capability.
+ * The server enables flow control for the connection only on receipt, so both sides always agree.
+ */
+export const ByteStreamFlowControlConfirmation = new Uint8Array([0x46, 0x43, 0x01, 0x00]);
+
+export function isByteStreamFlowControlConfirmation(streamId: unknown, chunk: Uint8Array): boolean {
+    return (
+        streamId === 0 &&
+        chunk.byteLength === ByteStreamFlowControlConfirmation.byteLength &&
+        ByteStreamFlowControlConfirmation.every((byte, index) => chunk[index] === byte)
+    );
+}
+
+/** Response header on the WebSocket upgrade through which a server confirms the capabilities it will honor. */
+export const SrpcCapabilitiesHeader = 'x-srpc-capabilities';
+
+/** Initial per-stream window in bytes. Both peers use this fixed value, so it is part of the protocol. */
+export const ByteStreamFlowControlWindowBytes = 256 * 1024;
+const FLOW_CONTROL_GRANT_THRESHOLD = ByteStreamFlowControlWindowBytes / 4;
+const FLOW_CONTROL_MAX_FRAME_BYTES = 64 * 1024;
+
+/** Encodes a credit grant as the payload of a byte-stream `write` frame sent by the receiver. */
+export function encodeByteStreamCredit(bytes: number): Uint8Array {
+    const frame = Buffer.alloc(4);
+    frame.writeUInt32BE(Math.min(Math.max(0, Math.floor(bytes)), 0xffffffff));
+    return frame;
+}
+
+export function decodeByteStreamCredit(chunk: Uint8Array): number | undefined {
+    return chunk.byteLength === 4 ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).readUInt32BE(0) : undefined;
 }
 
 export interface IByteStreamable {
@@ -72,6 +124,14 @@ export class SrpcByteStream extends Duplex {
     private remotelyDestroyed = false;
     private remoteFinished = false;
     private localFinished = false;
+    private readonly flowControlled: boolean;
+    // Sender side: bytes the remote receiver still allows, and the write waiting for more.
+    private credits = 0;
+    private flowWrite?: { chunk: Buffer; offset: number; callback: (error?: Error | null) => void };
+    private flowSending = false;
+    // Receiver side: cumulative bytes received from, and returned to, the remote sender.
+    private receivedBytes = 0;
+    private grantedBytes = 0;
 
     get id(): number {
         return this._id;
@@ -80,6 +140,9 @@ export class SrpcByteStream extends Duplex {
     constructor(stream: IByteStreamable, id = 0) {
         super();
         this.transport = stream.resolveByteStream?.() ?? stream.byteStream;
+        this.transport.activateFlowControl?.();
+        this.flowControlled = this.transport.flowControl === true && typeof this.transport.sendCredit === 'function';
+        if (this.flowControlled) this.credits = ByteStreamFlowControlWindowBytes;
         SrpcByteStream.ensureTransportInfo(this.transport);
         this.transport.attachDisconnectHandler(this.handleDisconnect);
 
@@ -171,7 +234,8 @@ export class SrpcByteStream extends Duplex {
             step: options.step,
             pendingReceiverBytes: 0,
             pendingReceiverChunkBytes: 0,
-            terminalSenders: new Map()
+            terminalSenders: new Map(),
+            transport: stream.byteStream
         };
     }
 
@@ -245,7 +309,7 @@ export class SrpcByteStream extends Duplex {
                 SrpcByteStream.abortReceiver(stream, id, new Error(`SRPC byte stream ${id} received data after finish`));
                 return false;
             }
-            const accepted = receiver.push(chunk);
+            const accepted = receiver.accept(chunk);
             receiver.notifyReceiverBufferChanged();
             return accepted;
         }
@@ -264,8 +328,11 @@ export class SrpcByteStream extends Duplex {
             info.pendingReceiverBytes + chunk.length > PENDING_RECEIVER_MAX_TOTAL_BYTES
         ) {
             logByteStream(stream.byteStream, id, false, 'Pending SRPC byte-stream receiver exceeded its buffer limit');
-            retainPendingError(info, pending, new Error('Pending receiver exceeded max buffered bytes'));
+            const overflow = new Error('Pending receiver exceeded max buffered bytes');
+            retainPendingError(info, pending, overflow);
             pending.chunks = [];
+            // A flow-controlled sender waits for credit that will never come; tell it the stream is dead.
+            releaseStalledSender(info, id, overflow);
             return false;
         }
 
@@ -330,15 +397,110 @@ export class SrpcByteStream extends Duplex {
         retainPendingDestroy(info, pending, error);
     }
 
+    /** Applies a credit frame from the remote receiver. Unknown or finished streams are ignored. */
+    static grantSender(stream: IByteStreamable, id: number, bytes: number): void {
+        const sender = SrpcByteStream.ensureInfo(stream).senders.get(id);
+        if (!sender?.flowControlled || bytes <= 0) return;
+        sender.credits = Math.min(sender.credits + bytes, Number.MAX_SAFE_INTEGER);
+        void sender.pumpFlowWrite();
+    }
+
+    /** Sends the pending `_write` chunk in window-sized frames, pausing whenever the receiver's window is exhausted. */
+    private async pumpFlowWrite(): Promise<void> {
+        if (this.flowSending) return;
+        this.flowSending = true;
+        try {
+            for (let pending = this.flowWrite; pending; pending = this.flowWrite) {
+                if (this.destroyed) {
+                    this.flowWrite = undefined;
+                    pending.callback(new Error(`SRPC byte stream ${this._id} was destroyed`));
+                    return;
+                }
+                if (pending.offset >= pending.chunk.length) {
+                    this.flowWrite = undefined;
+                    pending.callback();
+                    continue;
+                }
+                if (this.credits <= 0) return;
+                const size = Math.min(this.credits, pending.chunk.length - pending.offset, FLOW_CONTROL_MAX_FRAME_BYTES);
+                const frame = pending.chunk.subarray(pending.offset, pending.offset + size);
+                this.credits -= size;
+                pending.offset += size;
+                const result = await Promise.resolve(this.transport.write(this._id, frame));
+                if (result === false) {
+                    this.flowWrite = undefined;
+                    pending.callback(new Error(`SRPC byte stream ${this._id} is not writable`));
+                    return;
+                }
+            }
+        } catch (error) {
+            const pending = this.flowWrite;
+            this.flowWrite = undefined;
+            pending?.callback(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+            this.flowSending = false;
+            // A grant that arrived while the final frame was in flight must not be lost.
+            if (this.flowWrite && this.credits > 0 && !this.destroyed) void this.pumpFlowWrite();
+        }
+    }
+
+    /** Pushes a received chunk, enforcing the flow-control window for negotiated transports. */
+    private accept(chunk: Buffer): boolean {
+        if (this.flowControlled && chunk.length > 0) {
+            this.receivedBytes += chunk.length;
+            if (this.transport.enforceFlowControlWindow !== false && this.receivedBytes - this.grantedBytes > ByteStreamFlowControlWindowBytes) {
+                logByteStream(this.transport, this._id, false, 'SRPC byte-stream sender exceeded its flow-control window');
+                this.destroy(new Error(`SRPC byte stream ${this._id} exceeded its flow-control window`));
+                return false;
+            }
+        }
+        return this.push(chunk);
+    }
+
+    /**
+     * `read(n)` returns null until n bytes are buffered, which can never happen when n exceeds the window the
+     * sender is allowed to fill. Grant the shortfall up front (bounded) so such readers cannot deadlock.
+     */
+    private grantForLargeRead(size?: number): void {
+        if (!this.flowControlled || this.isSender || this.cleaned || this.remoteFinished || this.destroyed) return;
+        if (size === undefined || !Number.isFinite(size) || size <= this.readableLength) return;
+        const wanted = Math.min(size, 16 * 1024 * 1024) - this.readableLength;
+        const remainingCredit = ByteStreamFlowControlWindowBytes - (this.receivedBytes - this.grantedBytes);
+        const extra = wanted - remainingCredit;
+        if (extra <= 0) return;
+        this.grantedBytes += extra;
+        try {
+            void Promise.resolve(this.transport.sendCredit!(this._id, extra)).catch(() => {});
+        } catch {}
+    }
+
+    /** Returns window to the sender for bytes that have left this receiver's buffer. */
+    private grantCredits(): void {
+        if (!this.flowControlled || this.isSender || this.cleaned || this.remoteFinished || this.destroyed) return;
+        const delivered = this.receivedBytes - this.readableLength;
+        const grant = delivered - this.grantedBytes;
+        if (grant < FLOW_CONTROL_GRANT_THRESHOLD) return;
+        this.grantedBytes += grant;
+        try {
+            void Promise.resolve(this.transport.sendCredit!(this._id, grant)).catch(() => {});
+        } catch {}
+    }
+
     _read(): void {}
 
     override read(size?: number): any {
+        this.grantForLargeRead(size);
         const chunk = super.read(size);
         this.notifyReceiverBufferChanged();
         return chunk;
     }
 
     _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
+        if (this.flowControlled && this.isSender) {
+            this.flowWrite = { chunk, offset: 0, callback };
+            void this.pumpFlowWrite();
+            return;
+        }
         try {
             Promise.resolve(this.transport.write(this._id, chunk)).then(
                 result => {
@@ -385,6 +547,9 @@ export class SrpcByteStream extends Duplex {
     }
 
     _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+        const abandoned = this.flowWrite;
+        this.flowWrite = undefined;
+        abandoned?.callback(error ?? new Error(`SRPC byte stream ${this._id} was destroyed`));
         const normalSenderFinish = this.isSender && this.localFinished && !error;
         if (!normalSenderFinish) {
             logByteStream(this.transport, this._id, this.isSender, 'SRPC byte-stream destroyed', error ? { error: error.message } : undefined);
@@ -421,7 +586,7 @@ export class SrpcByteStream extends Duplex {
             this.destroy(pending.destroyedError);
             return;
         }
-        for (const chunk of pending.chunks) this.push(chunk);
+        for (const chunk of pending.chunks) this.accept(chunk);
         this.notifyReceiverBufferChanged();
         if (pending.finished) {
             this.remoteFinished = true;
@@ -455,6 +620,7 @@ export class SrpcByteStream extends Duplex {
 
     private notifyReceiverBufferChanged(): void {
         if (this.isSender || this.cleaned) return;
+        this.grantCredits();
         try {
             this.transport.receiverBufferChanged?.(this._id, this.readableLength);
         } catch {}
@@ -472,10 +638,19 @@ export class SrpcByteStream extends Duplex {
             step: 1,
             pendingReceiverBytes: 0,
             pendingReceiverChunkBytes: 0,
-            terminalSenders: new Map()
+            terminalSenders: new Map(),
+            transport
         };
         return transport[ByteStreamInfo]!;
     }
+}
+
+function releaseStalledSender(info: IByteStreamInfo, id: number, error: Error): void {
+    const transport = info.transport;
+    if (!transport?.flowControl) return;
+    try {
+        void Promise.resolve(transport.destroy(id, error)).catch(() => {});
+    } catch {}
 }
 
 function getPendingReceiver(info: IByteStreamInfo, id: number): IPendingReceiver | undefined {
@@ -486,6 +661,9 @@ function getPendingReceiver(info: IByteStreamInfo, id: number): IPendingReceiver
 
     const pending: IPendingReceiver = { chunks: [], bytes: 0, errorBytes: 0, finished: false, destroyed: false };
     pending.timeout = setTimeout(() => {
+        if (!pending.destroyed && !pending.finished && pending.bytes > 0) {
+            releaseStalledSender(info, id, new Error('Pending receiver expired before a receiver was attached'));
+        }
         deletePendingReceiver(info, id, pending);
     }, PENDING_RECEIVER_TTL_MS);
     pending.timeout.unref?.();
