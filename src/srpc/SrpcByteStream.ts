@@ -147,8 +147,6 @@ export class SrpcByteStream extends Duplex {
     // Receiver side: failing is scheduled (or constructing), so later chunks are ignored and errors can reach late listeners.
     private failing = false;
     private constructing = false;
-    // Receiver side: bytes a pending `read(n)` asked the sender to be allowed to buffer beyond the window.
-    private largeReadWanted = 0;
 
     get id(): number {
         return this._id;
@@ -321,11 +319,15 @@ export class SrpcByteStream extends Duplex {
         return true;
     }
 
-    /** Bytes the receivers of a transport may legitimately hold: one window each, or what a pending `read(n)` requested. */
+    /** Bytes the receivers of a transport may legitimately hold: what their senders were given credit for, at least one window each. */
     static getReceiveAllowanceBytes(stream: IByteStreamable): number {
         let total = 0;
         for (const receiver of SrpcByteStream.ensureInfo(stream).receivers.values()) {
-            if (receiver.flowControlled) total += Math.max(ByteStreamFlowControlWindowBytes, receiver.largeReadWanted);
+            if (receiver.flowControlled) {
+                // Bytes a sender pushed beyond the credit it was given are not legitimate, so they never raise the allowance.
+                const excess = Math.max(0, receiver.receivedBytes - ByteStreamFlowControlWindowBytes - receiver.grantedBytes);
+                total += Math.max(ByteStreamFlowControlWindowBytes, receiver.readableLength - excess);
+            }
         }
         return total;
     }
@@ -368,7 +370,7 @@ export class SrpcByteStream extends Duplex {
             retainPendingError(info, pending, overflow);
             pending.chunks = [];
             // A flow-controlled sender waits for credit that will never come; tell it the stream is dead.
-            releaseStalledSender(info, id, overflow);
+            releaseStalledSender(info, id, overflow, pending);
             return false;
         }
 
@@ -527,7 +529,6 @@ export class SrpcByteStream extends Duplex {
         if (!this.flowControlled || this.isSender || this.cleaned || this.remoteFinished || this.destroyed) return;
         if (size === undefined || !Number.isFinite(size) || size <= this.readableLength) return;
         const wanted = Math.min(size, 16 * 1024 * 1024) - this.readableLength;
-        this.largeReadWanted = Math.max(this.largeReadWanted, wanted + this.readableLength);
         const remainingCredit = ByteStreamFlowControlWindowBytes - (this.receivedBytes - this.grantedBytes);
         const extra = wanted - remainingCredit;
         if (extra <= 0) return;
@@ -554,7 +555,6 @@ export class SrpcByteStream extends Duplex {
     override read(size?: number): any {
         this.grantForLargeRead(size);
         const chunk = super.read(size);
-        if (chunk !== null) this.largeReadWanted = 0;
         this.notifyReceiverBufferChanged();
         return chunk;
     }
@@ -619,6 +619,8 @@ export class SrpcByteStream extends Duplex {
             logByteStream(this.transport, this._id, this.isSender, 'SRPC byte-stream destroyed', error ? { error: error.message } : undefined);
         }
         if (!this.remotelyDestroyed && !normalSenderFinish && (this.isSender || !this.remoteFinished)) {
+            // A receiver destroy already in flight must be ignored, not treated as an invalid ID (a finish records its own entry).
+            if (this.isSender && !this.localFinished) reserveTerminalSender(this.transport[ByteStreamInfo]!, this._id);
             try {
                 Promise.resolve(this.transport.destroy(this._id, error ?? undefined)).then(
                     result => {
@@ -720,9 +722,10 @@ export class SrpcByteStream extends Duplex {
     }
 }
 
-function releaseStalledSender(info: IByteStreamInfo, id: number, error: Error): void {
+function releaseStalledSender(info: IByteStreamInfo, id: number, error: Error, pending?: IPendingReceiver): void {
     const transport = info.transport;
     if (!transport?.flowControl) return;
+    if (pending) pending.peerNotified = true;
     try {
         void Promise.resolve(transport.destroy(id, error)).catch(() => {});
     } catch {}

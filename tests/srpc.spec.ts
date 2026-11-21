@@ -3331,6 +3331,68 @@ describe('srpc', () => {
                 assert.deepEqual(destroyed, [7]);
             });
 
+            it('does not destroy again when an aggregate-cap abort follows a pending overflow release', async t => {
+                t.mock.timers.enable({ apis: ['setTimeout'] });
+                const { destroyed, streamable } = fakeTransport();
+                for (let i = 0; i < 3; i++) SrpcByteStream.writeReceiver(streamable, 13, Buffer.alloc(1024 * 1024));
+                assert.deepEqual(destroyed, [13], 'the overflow releases the sender once');
+                SrpcByteStream.abortReceiver(streamable, 13, new Error('Too many buffered SRPC byte stream bytes'));
+                t.mock.timers.tick(10_000);
+                assert.deepEqual(destroyed, [13]);
+            });
+
+            it('keeps the receive allowance at or above what a well-behaved sender buffered after read(n)', () => {
+                const MiB = 1024 * 1024;
+                let credit = ByteStreamFlowControlWindowBytes;
+                const { transport, streamable } = fakeTransport();
+                Object.assign(transport, {
+                    enforceFlowControlWindow: false,
+                    sendCredit: (_id: number, bytes: number) => {
+                        credit += bytes;
+                        return true;
+                    }
+                });
+                const fill = (id: number) => {
+                    while (credit > 0) {
+                        const size = Math.min(64 * 1024, credit);
+                        credit -= size;
+                        SrpcByteStream.writeReceiver(streamable, id, Buffer.alloc(size));
+                    }
+                };
+                const receiver = SrpcByteStream.createReceiver(streamable, 2);
+                receiver.on('error', () => {});
+                fill(2);
+                assert.equal(receiver.read(10 * MiB), null);
+                receiver.read(); // consumes the buffered window while the large credit is still outstanding
+                fill(2);
+                const buffered = SrpcByteStream.getReceiverBufferedBytes(streamable, 2);
+                assert.ok(buffered > 8 * MiB, `buffered ${buffered}`);
+                assert.ok(SrpcByteStream.getReceiveAllowanceBytes(streamable) >= buffered);
+            });
+
+            it('limits the receive allowance to one window for a sender that ignores its credit', () => {
+                const { streamable } = fakeTransport();
+                (streamable.byteStream as { enforceFlowControlWindow?: boolean }).enforceFlowControlWindow = false;
+                const receiver = SrpcByteStream.createReceiver(streamable, 4);
+                receiver.on('error', () => {});
+                for (let i = 0; i < 40; i++) SrpcByteStream.writeReceiver(streamable, 4, Buffer.alloc(64 * 1024));
+                assert.equal(SrpcByteStream.getReceiveAllowanceBytes(streamable), ByteStreamFlowControlWindowBytes);
+                assert.ok(
+                    SrpcByteStream.getReceiveAllowanceBytes(streamable) < SrpcByteStream.getReceiverBufferedBytes(streamable, 4),
+                    'bytes beyond the credit given must not count as allowed'
+                );
+            });
+
+            it('ignores a receiver destroy that crosses the local sender destroy', async () => {
+                const { streamable } = fakeTransport();
+                const sender = SrpcByteStream.createSender(streamable);
+                sender.on('error', () => {});
+                sender.destroy(new Error('cancelled'));
+                await tickOnce();
+                assert.equal(SrpcByteStream.hasTerminalSender(streamable, sender.id), true);
+                assert.equal(SrpcByteStream.consumeTerminalSender(streamable, sender.id), true);
+            });
+
             it('does not notify the peer when aborting a stream whose receiver already closed', async () => {
                 const { destroyed, streamable } = fakeTransport();
                 const receiver = SrpcByteStream.createReceiver(streamable, 1);
