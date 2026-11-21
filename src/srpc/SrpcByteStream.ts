@@ -12,6 +12,14 @@ interface IByteStreamInfo {
     pendingReceiverChunkBytes: number;
     terminalSenders: Map<number, number>;
     transport?: IByteStream;
+    closedReceivers?: Map<number, IClosedReceiver>;
+}
+
+/** Bounded tombstone for a receiver that is gone, so late frames are dropped and late attachers learn the outcome. */
+interface IClosedReceiver {
+    expiresAt: number;
+    /** Set when the stream failed; a receiver attached afterwards is destroyed with this outcome. */
+    failed?: { error?: Error };
 }
 
 interface IPendingReceiver {
@@ -114,6 +122,8 @@ const PENDING_DESTROY_ERROR_MAX_BYTES = 1024;
 const PENDING_RECEIVER_MAX_TOTAL_BYTES = PENDING_RECEIVER_MAX_CHUNK_TOTAL_BYTES + PENDING_RECEIVER_MAX_COUNT * PENDING_DESTROY_ERROR_MAX_BYTES;
 const TERMINAL_SENDER_TTL_MS = 60_000;
 const TERMINAL_SENDER_MAX_COUNT = 65_536;
+const CLOSED_RECEIVER_TTL_MS = 60_000;
+const CLOSED_RECEIVER_MAX_COUNT = 65_536;
 
 export class SrpcByteStream extends Duplex {
     private readonly _id: number;
@@ -132,6 +142,8 @@ export class SrpcByteStream extends Duplex {
     // Receiver side: cumulative bytes received from, and returned to, the remote sender.
     private receivedBytes = 0;
     private grantedBytes = 0;
+    /** Failure reported to the remote sender when the local error is withheld from a consumer without an error listener. */
+    private abortReason?: Error;
 
     get id(): number {
         return this._id;
@@ -216,6 +228,13 @@ export class SrpcByteStream extends Duplex {
             logByteStream(this.transport, this._id, false, 'SRPC byte-stream receiver created');
             this.flushPendingReceiver(info);
             this.on('end', () => this.cleanup());
+            const closed = takeFailedClosedReceiver(info, this._id);
+            if (closed && !this.destroyed) {
+                // The upload already failed and expired while no handler was attached; surface that now.
+                this.remotelyDestroyed = true;
+                this.destroy(closed.error);
+                return;
+            }
             if (this.transport.attachReceiver) {
                 Promise.resolve(this.transport.attachReceiver(this._id)).catch(error => {
                     this.destroy(error instanceof Error ? error : new Error(String(error)));
@@ -314,6 +333,7 @@ export class SrpcByteStream extends Duplex {
             return accepted;
         }
 
+        if (isClosedReceiver(info, id)) return true;
         const pending = requirePendingReceiver(info, id);
         if (pending.destroyed) return false;
         if (pending.finished) {
@@ -366,6 +386,7 @@ export class SrpcByteStream extends Duplex {
             return;
         }
 
+        if (isClosedReceiver(info, id)) return;
         const pending = requirePendingReceiver(info, id);
         if (pending.destroyed) return;
         pending.finished = true;
@@ -393,6 +414,7 @@ export class SrpcByteStream extends Duplex {
             return;
         }
 
+        if (isClosedReceiver(info, id)) return;
         const pending = requirePendingReceiver(info, id);
         retainPendingDestroy(info, pending, error);
     }
@@ -450,7 +472,10 @@ export class SrpcByteStream extends Duplex {
             this.receivedBytes += chunk.length;
             if (this.transport.enforceFlowControlWindow !== false && this.receivedBytes - this.grantedBytes > ByteStreamFlowControlWindowBytes) {
                 logByteStream(this.transport, this._id, false, 'SRPC byte-stream sender exceeded its flow-control window');
-                this.destroy(new Error(`SRPC byte stream ${this._id} exceeded its flow-control window`));
+                // Emitting 'error' without a listener would crash the process, so keep the failure on this stream.
+                const violation = new Error(`SRPC byte stream ${this._id} exceeded its flow-control window`);
+                this.abortReason = violation;
+                this.destroy(this.listenerCount('error') > 0 ? violation : undefined);
                 return false;
             }
         }
@@ -556,7 +581,7 @@ export class SrpcByteStream extends Duplex {
         }
         if (!this.remotelyDestroyed && !normalSenderFinish && (this.isSender || !this.remoteFinished)) {
             try {
-                Promise.resolve(this.transport.destroy(this._id, error ?? undefined)).then(
+                Promise.resolve(this.transport.destroy(this._id, error ?? this.abortReason)).then(
                     result => {
                         this.cleanup();
                         callback(result === false ? new Error(`SRPC byte stream ${this._id} is not writable`) : error);
@@ -613,7 +638,10 @@ export class SrpcByteStream extends Duplex {
         if (ownsCurrentEntry) {
             if (this.isSender) {
                 info?.senders.delete(this._id);
-            } else info?.receivers.delete(this._id);
+            } else {
+                info?.receivers.delete(this._id);
+                if (info) recordClosedReceiver(info, this._id);
+            }
         }
         this.transport.detachDisconnectHandler(this.handleDisconnect);
     }
@@ -653,6 +681,35 @@ function releaseStalledSender(info: IByteStreamInfo, id: number, error: Error): 
     } catch {}
 }
 
+function recordClosedReceiver(info: IByteStreamInfo, id: number, failed?: { error?: Error }): void {
+    const closed = (info.closedReceivers ??= new Map());
+    const now = Date.now();
+    closed.delete(id);
+    if (closed.size >= CLOSED_RECEIVER_MAX_COUNT) {
+        for (const [key, record] of closed) {
+            if (record.expiresAt <= now || closed.size >= CLOSED_RECEIVER_MAX_COUNT) closed.delete(key);
+            else break;
+        }
+    }
+    closed.set(id, { expiresAt: now + CLOSED_RECEIVER_TTL_MS, failed });
+}
+
+function isClosedReceiver(info: IByteStreamInfo, id: number): boolean {
+    const record = info.closedReceivers?.get(id);
+    if (!record) return false;
+    if (record.expiresAt > Date.now()) return true;
+    info.closedReceivers!.delete(id);
+    return false;
+}
+
+function takeFailedClosedReceiver(info: IByteStreamInfo, id: number): { error?: Error } | undefined {
+    if (!isClosedReceiver(info, id)) return undefined;
+    const record = info.closedReceivers!.get(id)!;
+    if (!record.failed) return undefined;
+    info.closedReceivers!.delete(id);
+    return record.failed;
+}
+
 function getPendingReceiver(info: IByteStreamInfo, id: number): IPendingReceiver | undefined {
     info.pendingReceivers ??= new Map();
     const existing = info.pendingReceivers.get(id);
@@ -661,8 +718,12 @@ function getPendingReceiver(info: IByteStreamInfo, id: number): IPendingReceiver
 
     const pending: IPendingReceiver = { chunks: [], bytes: 0, errorBytes: 0, finished: false, destroyed: false };
     pending.timeout = setTimeout(() => {
-        if (!pending.destroyed && !pending.finished && pending.bytes > 0) {
-            releaseStalledSender(info, id, new Error('Pending receiver expired before a receiver was attached'));
+        if (pending.destroyed) {
+            recordClosedReceiver(info, id, { error: pending.destroyedError });
+        } else if (!pending.finished && pending.bytes > 0 && info.transport?.flowControl) {
+            const error = new Error('Pending receiver expired before a receiver was attached');
+            releaseStalledSender(info, id, error);
+            recordClosedReceiver(info, id, { error });
         }
         deletePendingReceiver(info, id, pending);
     }, PENDING_RECEIVER_TTL_MS);

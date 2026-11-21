@@ -109,8 +109,6 @@ const DefaultConnectTimeoutMs = 60_000;
 const DefaultLateReplyTombstoneTtlMs = 60_000;
 const MaxLateReplyTombstones = 256;
 const MaxByteStreamId = 0x7fffffff;
-// Flow-controlled receivers buffer at most one window each, so only the aggregate needs a last-resort cap.
-const MaxFlowControlledByteStreamBytes = 64 * 1024 * 1024;
 const MaxBackpressuredByteStreams = 1_024;
 
 interface HandlerPressureState {
@@ -592,7 +590,7 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
             SrpcByteStream.writeReceiver(this, op.streamId, op.write.chunk);
             this.updateByteStreamBufferedBytes(generation, op.streamId, SrpcByteStream.getReceiverBufferedBytes(this, op.streamId));
             const state = this.getByteStreamPressureState(generation);
-            if (this.totalByteStreamBufferedBytes(state) > MaxFlowControlledByteStreamBytes) {
+            if (this.totalByteStreamBufferedBytes(state) > this.maxBufferedBytes) {
                 this.logger?.warn('SRPC client byte-stream buffer limit exceeded', {
                     srpc: { ...this.logData(), byteStreamId: op.streamId, bufferedBytes: this.totalByteStreamBufferedBytes(state) }
                 });
