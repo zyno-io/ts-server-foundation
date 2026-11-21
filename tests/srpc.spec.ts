@@ -3249,6 +3249,203 @@ describe('srpc', () => {
                 ])) as [Error];
                 assert.equal(error.message, 'upload aborted');
             });
+
+            const tickOnce = () => new Promise(resolve => setImmediate(resolve));
+            async function withoutUncaught(fn: (uncaught: Error[]) => Promise<void>): Promise<void> {
+                const uncaught: Error[] = [];
+                const onUncaught = (error: Error) => uncaught.push(error);
+                process.prependListener('uncaughtException', onUncaught);
+                try {
+                    await fn(uncaught);
+                } finally {
+                    process.removeListener('uncaughtException', onUncaught);
+                }
+            }
+
+            it('does not crash a data-only consumer when the peer destroys its stream with a reason', async () => {
+                await withoutUncaught(async uncaught => {
+                    const { streamable } = fakeTransport();
+                    const receiver = SrpcByteStream.createReceiver(streamable, 1);
+                    receiver.on('data', () => {});
+                    SrpcByteStream.destroySubstream(streamable, 1, 'peer aborted');
+                    await tickOnce();
+                    await tickOnce();
+                    assert.deepEqual(
+                        uncaught.map(error => error.message),
+                        []
+                    );
+                    assert.equal(receiver.destroyed, true);
+                    assert.equal(receiver.errored?.message, 'peer aborted');
+                });
+            });
+
+            it('does not crash a data-only consumer attached after a failed upload expired', async t => {
+                await withoutUncaught(async uncaught => {
+                    t.mock.timers.enable({ apis: ['setTimeout'] });
+                    const { streamable } = fakeTransport();
+                    SrpcByteStream.destroySubstream(streamable, 5, 'upload aborted');
+                    t.mock.timers.tick(10_000);
+                    t.mock.timers.reset();
+                    const receiver = SrpcByteStream.createReceiver(streamable, 5);
+                    receiver.on('data', () => {});
+                    await tickOnce();
+                    await tickOnce();
+                    assert.deepEqual(
+                        uncaught.map(error => error.message),
+                        []
+                    );
+                    assert.equal(receiver.destroyed, true);
+                });
+            });
+
+            it('delivers a violation found while flushing pending data to a listener attached after construction', async () => {
+                const { streamable } = fakeTransport();
+                SrpcByteStream.writeReceiver(streamable, 11, Buffer.alloc(ByteStreamFlowControlWindowBytes + 1));
+                const receiver = SrpcByteStream.createReceiver(streamable, 11);
+                const errors: string[] = [];
+                receiver.on('error', error => errors.push(error.message));
+                await tickOnce();
+                await tickOnce();
+                assert.equal(errors.length, 1);
+                assert.match(errors[0], /flow-control window/);
+            });
+
+            it('notifies the peer once when aborting a stream that has no receiver', async t => {
+                t.mock.timers.enable({ apis: ['setTimeout'] });
+                const { destroyed, streamable } = fakeTransport();
+                SrpcByteStream.writeReceiver(streamable, 7, Buffer.alloc(100));
+                for (let i = 0; i < 5; i++) {
+                    SrpcByteStream.abortReceiver(streamable, 7, new Error('Too many buffered SRPC byte stream bytes'));
+                    SrpcByteStream.writeReceiver(streamable, 7, Buffer.alloc(100));
+                }
+                t.mock.timers.tick(10_000);
+                t.mock.timers.reset();
+                assert.deepEqual(destroyed, [7], 'later aborts and the expiry must not destroy the stream again');
+
+                const receiver = SrpcByteStream.createReceiver(streamable, 7);
+                receiver.on('error', () => {});
+                await Promise.race([
+                    new Promise(resolve => receiver.once('close', resolve)),
+                    delay(500).then(() => assert.fail('late receiver waits forever'))
+                ]);
+                assert.deepEqual(destroyed, [7]);
+            });
+
+            it('does not notify the peer when aborting a stream whose receiver already closed', async () => {
+                const { destroyed, streamable } = fakeTransport();
+                const receiver = SrpcByteStream.createReceiver(streamable, 1);
+                receiver.on('error', () => {});
+                receiver.destroy();
+                await tickOnce();
+                assert.deepEqual(destroyed, [1]);
+                SrpcByteStream.abortReceiver(streamable, 1, new Error('late'));
+                assert.deepEqual(destroyed, [1]);
+            });
+
+            it('prunes expired tombstones whenever a new one is recorded', async t => {
+                t.mock.timers.enable({ apis: ['Date'] });
+                const { transport, streamable } = fakeTransport();
+                const closedCount = () => {
+                    const info = Object.getOwnPropertySymbols(transport)
+                        .map(symbol => (transport as unknown as Record<symbol, { closedReceivers?: Map<number, unknown> }>)[symbol])
+                        .find(value => value?.closedReceivers);
+                    return info?.closedReceivers?.size ?? 0;
+                };
+                for (const id of [1, 3, 5, 7]) {
+                    const receiver = SrpcByteStream.createReceiver(streamable, id);
+                    receiver.on('error', () => {});
+                    receiver.destroy();
+                }
+                await tickOnce();
+                assert.equal(closedCount(), 4);
+                t.mock.timers.tick(61_000);
+                const receiver = SrpcByteStream.createReceiver(streamable, 9);
+                receiver.on('error', () => {});
+                receiver.destroy();
+                await tickOnce();
+                assert.equal(closedCount(), 1, 'expired tombstones must be dropped on insert');
+            });
+
+            it('fails a receiver attached after a completed upload expired unattached', async t => {
+                t.mock.timers.enable({ apis: ['setTimeout'] });
+                const { streamable } = fakeTransport();
+                SrpcByteStream.writeReceiver(streamable, 9, Buffer.alloc(100));
+                SrpcByteStream.finishReceiver(streamable, 9);
+                t.mock.timers.tick(10_000);
+                t.mock.timers.reset();
+                const receiver = SrpcByteStream.createReceiver(streamable, 9);
+                receiver.on('error', () => {});
+                await Promise.race([
+                    new Promise(resolve => receiver.once('close', resolve)),
+                    delay(500).then(() => assert.fail('late receiver waits forever'))
+                ]);
+                assert.equal(receiver.destroyed, true);
+            });
+        });
+
+        it('lets a reader use read(n) larger than the default client buffer cap', async () => {
+            const harness = await createHarness();
+            const total = 12 * MiB;
+            harness.server.registerMessageHandler('uDownload', (stream, _data) => {
+                const sender = SrpcByteStream.createSender(stream);
+                sender.on('error', () => {});
+                setTimeout(() => void writePattern(sender, total).catch(() => {}), 200);
+                return { streamId: sender.id, bytesTotal: total };
+            });
+            const client = harness.createClient('flow-big-read-default-cap');
+            try {
+                await client.connect();
+                SrpcByteStream.createSender(client).destroy();
+                await delay(50);
+                const download = await client.invoke('uDownload', { filename: 'big' });
+                const receiver = SrpcByteStream.createReceiver(client, download.streamId);
+                receiver.on('error', () => {});
+                const got = deferred<number>();
+                receiver.on('readable', () => {
+                    const chunk = receiver.read(10 * MiB);
+                    if (chunk) got.resolve(chunk.length);
+                });
+                assert.equal(await Promise.race([got.promise, delay(10_000).then(() => -1)]), 10 * MiB);
+                assert.equal(receiver.destroyed, false);
+            } finally {
+                await harness.close();
+            }
+        });
+
+        it('does not abort many slow well-behaved streams under a small client buffer cap', async () => {
+            const harness = await createHarness();
+            const count = 8;
+            harness.server.registerMessageHandler('uDownload', (stream, _data) => {
+                const sender = SrpcByteStream.createSender(stream);
+                sender.on('error', () => {});
+                setTimeout(() => void writePattern(sender, MiB).catch(() => {}), 300);
+                return { streamId: sender.id, bytesTotal: MiB };
+            });
+            const client = harness.createClient('flow-many-slow', {}, secret, { maxBufferedBytes: MiB });
+            try {
+                await client.connect();
+                SrpcByteStream.createSender(client).destroy();
+                await delay(50);
+                const receivers: SrpcByteStream[] = [];
+                for (let i = 0; i < count; i++) {
+                    const download = await client.invoke('uDownload', { filename: `slow${i}` });
+                    const receiver = SrpcByteStream.createReceiver(client, download.streamId);
+                    receiver.on('error', () => {});
+                    receivers.push(receiver);
+                }
+                await delay(1_500);
+                // count x one window exceeds the 1 MiB cap, yet nothing misbehaves.
+                assert.ok(
+                    receivers.every(receiver => !receiver.destroyed),
+                    'slow streams must not be aborted'
+                );
+                for (const receiver of receivers) {
+                    const result = verifyPattern(await collectChunks(receiver));
+                    assert.deepEqual(result, { bytes: MiB, intact: true });
+                }
+            } finally {
+                await harness.close();
+            }
         });
 
         it('applies the configured maxBufferedBytes to negotiated client byte streams', async () => {

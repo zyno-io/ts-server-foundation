@@ -590,9 +590,12 @@ export class SrpcClient<TClientInput extends BaseMessage = BaseMessage, TServerO
             SrpcByteStream.writeReceiver(this, op.streamId, op.write.chunk);
             this.updateByteStreamBufferedBytes(generation, op.streamId, SrpcByteStream.getReceiverBufferedBytes(this, op.streamId));
             const state = this.getByteStreamPressureState(generation);
-            if (this.totalByteStreamBufferedBytes(state) > this.maxBufferedBytes) {
+            // Well-behaved streams hold at most one window (or a requested large read) each, so the configured cap
+            // only limits what exceeds that: a slow reader never costs other streams or a large concurrent set.
+            const buffered = this.totalByteStreamBufferedBytes(state);
+            if (buffered > this.maxBufferedBytes && buffered > SrpcByteStream.getReceiveAllowanceBytes(this)) {
                 this.logger?.warn('SRPC client byte-stream buffer limit exceeded', {
-                    srpc: { ...this.logData(), byteStreamId: op.streamId, bufferedBytes: this.totalByteStreamBufferedBytes(state) }
+                    srpc: { ...this.logData(), byteStreamId: op.streamId, bufferedBytes: buffered }
                 });
                 SrpcByteStream.abortReceiver(this, op.streamId, new Error('Too many buffered SRPC byte stream bytes'));
                 this.clearByteStreamPressure(generation, op.streamId);
