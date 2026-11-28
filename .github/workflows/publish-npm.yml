@@ -60,6 +60,17 @@ jobs:
 
       - name: Publish reflection, utils, and foundation with OIDC
         run: |
-          (cd packages/reflection && npm publish --registry https://registry.npmjs.org/ --access public)
-          (cd packages/utils && npm publish --registry https://registry.npmjs.org/ --access public)
-          npm publish --registry https://registry.npmjs.org/ --access public
+          # Skip a version that is already on npm, so re-running after a partial failure publishes only
+          # what is missing instead of failing on the first package that already went out.
+          publish_if_unpublished() {
+            name=$(node -p "require('./$1/package.json').name")
+            version=$(node -p "require('./$1/package.json').version")
+            if [ "$(npm view "$name@$version" version --registry https://registry.npmjs.org/ 2>/dev/null)" = "$version" ]; then
+              echo "$name@$version is already published; skipping."
+            else
+              (cd "$1" && npm publish --registry https://registry.npmjs.org/ --access public)
+            fi
+          }
+          publish_if_unpublished packages/reflection
+          publish_if_unpublished packages/utils
+          publish_if_unpublished .
