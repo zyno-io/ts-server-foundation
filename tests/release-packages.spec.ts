@@ -55,11 +55,15 @@ describe('release package preparation', () => {
         assert.doesNotMatch(gitlab, /npm publish|PRIVATE_NPM/);
 
         const workflow = readFileSync(join(process.cwd(), '.github', 'workflows', 'publish-npm.yml'), 'utf8');
-        const reflectionPublish = '(cd packages/reflection && npm publish --registry https://registry.npmjs.org/ --access public)';
-        const utilsPublish = '(cd packages/utils && npm publish --registry https://registry.npmjs.org/ --access public)';
-        const foundationPublish = '\n          npm publish --registry https://registry.npmjs.org/ --access public';
+        assert.ok(workflow.includes('(cd "$1" && npm publish --registry https://registry.npmjs.org/ --access public)'));
+        // Already-published versions are skipped so a re-run after a partial failure can finish.
+        assert.match(workflow, /npm view "\$name@\$version" version --registry https:\/\/registry\.npmjs\.org\//);
+        const reflectionPublish = '\n          publish_if_unpublished packages/reflection\n';
+        const utilsPublish = '\n          publish_if_unpublished packages/utils\n';
+        const foundationPublish = '\n          publish_if_unpublished .\n';
         assert.ok(workflow.includes(reflectionPublish));
         assert.ok(workflow.includes(utilsPublish));
+        assert.ok(workflow.includes(foundationPublish));
         assert.ok(workflow.indexOf(reflectionPublish) < workflow.indexOf(foundationPublish));
         assert.ok(workflow.indexOf(utilsPublish) < workflow.indexOf(foundationPublish));
         assert.match(workflow, /run: yarn build\n/);
