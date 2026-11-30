@@ -81,7 +81,11 @@ export interface CreateAppOptions<C extends BaseAppConfig = BaseAppConfig> exten
     enableWorker?: boolean;
     enableDkRpc?: boolean;
     /** OpenAPI document generation options. */
-    openapi?: { contributors?: OpenApiContributor[] };
+    openapi?: {
+        contributors?: OpenApiContributor[];
+        /** Extension a property tagged `@unlisted` gets, with the value `unlisted`. Must start with `x-`. Default `x-darban-visibility`. */
+        unlistedExtension?: string;
+    };
 }
 
 interface RegisteredCommand {
@@ -118,6 +122,11 @@ export class App<C extends BaseAppConfig = BaseAppConfig> {
     private readonly shutdownDrains = new Set<AppCleanup>();
     private cliServiceMode = false;
     private replMode = false;
+
+    /** Extension written for `@unlisted` properties, from `createApp({ openapi: { unlistedExtension } })`. */
+    get openapiUnlistedExtension(): string | undefined {
+        return this.options.openapi?.unlistedExtension;
+    }
 
     /** OpenAPI contributors registered through `createApp({ openapi: { contributors } })`. */
     get openapiContributors(): readonly OpenApiContributor[] | undefined {

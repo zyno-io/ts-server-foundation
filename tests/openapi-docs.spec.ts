@@ -1333,6 +1333,23 @@ describe('openapi @unlisted property tag', () => {
         assert.equal(asSchema(body.properties?.name)['x-darban-visibility'], undefined);
     });
 
+    it('writes a configured extension instead', () => {
+        const custom = serializeOpenApiSchema(
+            createApp({ controllers: [UnlistedController], enableHealthcheck: false, openapi: { unlistedExtension: 'x-hidden' } })
+        );
+        const hidden = asSchema(custom.components!.schemas!.UnlistedRecord.properties?.hidden);
+        assert.equal(hidden['x-hidden'], 'unlisted');
+        assert.equal(hidden['x-darban-visibility'], undefined);
+        const viaOption = serializeOpenApiSchema(createApp({ controllers: [UnlistedController], enableHealthcheck: false }), {
+            unlistedExtension: 'x-other'
+        });
+        assert.equal(asSchema(viaOption.components!.schemas!.UnlistedRecord.properties?.hidden)['x-other'], 'unlisted');
+        assert.throws(
+            () => serializeOpenApiSchema(createApp({ controllers: [UnlistedController], enableHealthcheck: false }), { unlistedExtension: 'hidden' }),
+            /must start with x-/
+        );
+    });
+
     it('exposes the tag through reflection', () => {
         const reflection = ReflectionClass.from(UnlistedRecord);
         assert.equal(reflection.getProperty('hidden').isUnlisted(), true);
