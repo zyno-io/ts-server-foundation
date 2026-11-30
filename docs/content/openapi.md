@@ -465,7 +465,33 @@ interface Widget {
 }
 ```
 
-When a property's schema is a reference to a component, `description`, `deprecated` and `x-sunset` are written next to `$ref` (OpenAPI 3.1 allows this); the reference is not wrapped in `allOf`:
+`@unlisted` on a property sets `x-darban-visibility: unlisted` on its schema. The Darban gateway leaves such a property, and its `required` entry, out of the composed document, so use it for fields that are not part of the public API, such as administrator-only ones. It does nothing for a service that does not run behind Darban, and it is ignored on operations and parameters.
+
+The extension name is configurable, so the framework carries no gateway vocabulary of its own. The value is always `unlisted`.
+
+```ts
+createApp({ openapi: { unlistedExtension: 'x-visibility' } });
+// or per call
+serializeOpenApiSchema(app, { unlistedExtension: 'x-visibility' });
+```
+
+The default is `x-darban-visibility`. The name must start with `x-`; the per-call option wins over the app's.
+
+::: warning Darban rejects `example`, `examples` and `default` next to a hidden property
+Darban refuses a schema that has a hidden property and also carries `example`, `examples` or `default`. TSF emits `examples` from `openapi.response({ examples })`, so do not combine it with a body type that has an `@unlisted` property.
+:::
+
+```ts
+interface Widget {
+    /**
+     * Internal routing hint.
+     * @unlisted
+     */
+    shard?: string;
+}
+```
+
+When a property's schema is a reference to a component, `description`, `deprecated`, `x-sunset` and `x-darban-visibility` are written next to `$ref` (OpenAPI 3.1 allows this); the reference is not wrapped in `allOf`:
 
 ```yaml
 previous:

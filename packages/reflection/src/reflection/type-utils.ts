@@ -477,7 +477,8 @@ export function utilitySourcePropertiesFromType(type: Type): TypePropertySignatu
                     optional: property.isOptional() ? true : undefined,
                     description: property.getDescription() || undefined,
                     deprecated: property.getDeprecated(),
-                    sunset: property.getSunset()
+                    sunset: property.getSunset(),
+                    unlisted: property.isUnlisted() || undefined
                 }));
         } catch (error) {
             if (error instanceof Error && error.message.startsWith('No runtime type metadata for ')) return [];
@@ -509,7 +510,8 @@ export function cloneUtilityProperty(property: TypePropertySignature): TypePrope
         optional: property.optional ? true : undefined,
         description: property.description,
         deprecated: property.deprecated,
-        sunset: property.sunset
+        sunset: property.sunset,
+        unlisted: property.unlisted
     };
 }
 

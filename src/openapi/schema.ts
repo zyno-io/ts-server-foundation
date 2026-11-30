@@ -23,6 +23,8 @@ export interface OpenApiSchemaContext {
     componentNames: WeakMap<object, string>;
     componentTypes: Map<string, object>;
     objectLiteralComponents: Map<string, Array<{ name: string; signature: string }>>;
+    /** Extension written on a property tagged `@unlisted`. */
+    unlistedExtension: string;
 }
 
 export interface OpenApiTypeProperty {
@@ -32,6 +34,8 @@ export interface OpenApiTypeProperty {
     description?: string;
     deprecated?: string;
     sunset?: string;
+    /** `@unlisted`: the property is hidden from the published reference. */
+    unlisted?: boolean;
 }
 
 interface TaggedObjectUnion {
@@ -46,6 +50,8 @@ export interface OpenApiDocFields {
     deprecated?: string;
     /** `@sunset` date (YYYY-MM-DD). */
     sunset?: string;
+    /** `@unlisted`: writes the `unlistedExtension` (default `x-darban-visibility`) as `unlisted` on the property schema. */
+    unlisted?: boolean;
 }
 
 /** Combines a description with the `**Deprecated:** <text>` paragraph used for deprecated items. */
@@ -59,16 +65,27 @@ export function describeOpenApiDeprecation(description: string | undefined, depr
  * Applies description, deprecation and sunset to a schema. A `$ref` schema keeps them as siblings
  * of `$ref` (allowed by OpenAPI 3.1) rather than being wrapped in `allOf`.
  */
-export function applyOpenApiDocFields<T extends OpenApiSchemaObject | OpenApiReferenceObject>(schema: T, fields: OpenApiDocFields): T {
+export function applyOpenApiDocFields<T extends OpenApiSchemaObject | OpenApiReferenceObject>(
+    schema: T,
+    fields: OpenApiDocFields,
+    unlistedExtension: string = DEFAULT_OPENAPI_UNLISTED_EXTENSION
+): T {
     const description = describeOpenApiDeprecation(fields.description, fields.deprecated);
     if (description) schema.description = description;
     if (fields.deprecated !== undefined) (schema as OpenApiSchemaObject).deprecated = true;
     if (fields.sunset) (schema as OpenApiSchemaObject)['x-sunset'] = fields.sunset;
+    if (fields.unlisted) (schema as OpenApiSchemaObject)[unlistedExtension as `x-${string}`] = 'unlisted';
     return schema;
 }
 
-export function createOpenApiSchemaContext(): OpenApiSchemaContext {
+/** The extension `@unlisted` writes unless `unlistedExtension` says otherwise. */
+export const DEFAULT_OPENAPI_UNLISTED_EXTENSION = 'x-darban-visibility';
+
+export function createOpenApiSchemaContext(options: { unlistedExtension?: string } = {}): OpenApiSchemaContext {
+    const unlistedExtension = options.unlistedExtension ?? DEFAULT_OPENAPI_UNLISTED_EXTENSION;
+    if (!unlistedExtension.startsWith('x-')) throw new Error('OpenAPI unlistedExtension must start with x-');
     return {
+        unlistedExtension,
         schemas: {},
         generating: new Set(),
         componentNames: new WeakMap(),
@@ -112,7 +129,8 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
                 required: !property.isOptional(),
                 description: property.getDescription() || undefined,
                 deprecated: property.getDeprecated(),
-                sunset: property.getSunset()
+                sunset: property.getSunset(),
+                unlisted: property.isUnlisted() || undefined
             }));
     }
 
@@ -125,7 +143,8 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
                 required: property.optional !== true && !allowsUndefined(property.type),
                 description: property.description,
                 deprecated: property.deprecated,
-                sunset: property.sunset
+                sunset: property.sunset,
+                unlisted: property.unlisted
             }));
     }
 
@@ -462,7 +481,7 @@ function schemaForProperties(
 
     const required: string[] = [];
     for (const property of properties) {
-        const propertySchema = applyOpenApiDocFields(typeToOpenApiSchema(property.type, context), property);
+        const propertySchema = applyOpenApiDocFields(typeToOpenApiSchema(property.type, context), property, context.unlistedExtension);
         schema.properties![property.name] = propertySchema;
         if (property.required) required.push(property.name);
     }
@@ -709,7 +728,8 @@ function collectObjectLiteralProperties(type: TypeObjectLiteral, seen = new Set<
                 optional: property.required ? undefined : true,
                 description: property.description,
                 deprecated: property.deprecated,
-                sunset: property.sunset
+                sunset: property.sunset,
+                unlisted: property.unlisted
             }))
         );
     }

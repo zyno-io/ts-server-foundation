@@ -44,6 +44,11 @@ export interface SerializeOpenApiOptions {
     includeInternal?: boolean;
     /** Replaces the contributors registered on the app (`createApp({ openapi: { contributors } })`). */
     contributors?: readonly OpenApiContributor[];
+    /**
+     * Extension that a property tagged `@unlisted` gets, with the value `unlisted`. Replaces the one set on the app
+     * (`createApp({ openapi: { unlistedExtension } })`). Must start with `x-`. Default `x-darban-visibility`.
+     */
+    unlistedExtension?: string;
 }
 
 export interface DumpOpenApiOptions extends SerializeOpenApiOptions {
@@ -57,7 +62,7 @@ interface ApiResponseMetadata {
 
 export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: SerializeOpenApiOptions = {}): OpenApiDocument {
     const packageJson = getPackageJson();
-    const schemaContext = createOpenApiSchemaContext();
+    const schemaContext = createOpenApiSchemaContext({ unlistedExtension: options.unlistedExtension ?? app.openapiUnlistedExtension });
     const document: OpenApiDocument = {
         openapi: '3.1.0',
         jsonSchemaDialect: 'https://spec.openapis.org/oas/3.1/dialect/base',
@@ -459,7 +464,11 @@ function schemaForJsonBodyWithoutFileUploads(type: Type, schemaContext: ReturnTy
 
     for (const property of listOpenApiTypeProperties(type)) {
         if (typeHasOpenApiFileUpload(property.type)) continue;
-        schema.properties![property.name] = applyOpenApiDocFields(typeToOpenApiSchema(property.type, schemaContext), property);
+        schema.properties![property.name] = applyOpenApiDocFields(
+            typeToOpenApiSchema(property.type, schemaContext),
+            property,
+            schemaContext.unlistedExtension
+        );
         if (property.required) required.push(property.name);
     }
 

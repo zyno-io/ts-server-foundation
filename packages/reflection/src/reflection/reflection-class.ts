@@ -140,6 +140,11 @@ export class ReflectionProperty {
         return this.metadata.sunset;
     }
 
+    /** Whether a JSDoc `@unlisted` tag hides this property from published API documentation. */
+    isUnlisted(): boolean {
+        return this.metadata.unlisted === true;
+    }
+
     isPublic(): boolean {
         return true;
     }

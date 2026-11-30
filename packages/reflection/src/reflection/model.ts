@@ -37,6 +37,8 @@ export interface TypeBase<K extends ReflectionKind = ReflectionKind> {
     deprecated?: string;
     /** Date (YYYY-MM-DD) from a JSDoc `@sunset` tag. */
     sunset?: string;
+    /** Set by a JSDoc `@unlisted` tag on a property: the property is hidden from published API documentation. */
+    unlisted?: boolean;
     parent?: Type;
     annotations?: Record<string, Type>;
     validation?: ValidationAnnotation[];
@@ -124,6 +126,8 @@ export interface PropertyMetadata {
     description?: string;
     deprecated?: string;
     sunset?: string;
+    /** Set by a JSDoc `@unlisted` tag. */
+    unlisted?: boolean;
 }
 
 export interface ParameterMetadata {

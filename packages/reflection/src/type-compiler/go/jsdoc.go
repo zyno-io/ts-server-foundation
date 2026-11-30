@@ -13,7 +13,7 @@ import (
 //
 // summary is the first paragraph with its lines joined by spaces. body holds the remaining
 // description paragraphs with line and paragraph breaks preserved so Markdown lists and code
-// fences survive. Only the documented tags (@param, @returns/@return, @deprecated, @sunset)
+// fences survive. Only the documented tags (@param, @returns/@return, @deprecated, @sunset, @unlisted)
 // are retained; unknown tags are ignored.
 type jsDocInfo struct {
 	summary       string
@@ -24,6 +24,7 @@ type jsDocInfo struct {
 	deprecated    string
 	hasDeprecated bool
 	sunset        string
+	unlisted      bool
 }
 
 var jsDocSunsetPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
@@ -94,6 +95,8 @@ func parseJsDoc(raw string) jsDocInfo {
 			if len(value) > 0 && jsDocSunsetPattern.MatchString(value[0]) {
 				doc.sunset = value[0]
 			}
+		case "unlisted":
+			doc.unlisted = true
 		}
 	}
 	return doc
@@ -303,7 +306,7 @@ func (doc jsDocInfo) docsExpr() string {
 	return "{" + strings.Join(items, ", ") + "}"
 }
 
-// fieldItems renders `description`, `deprecated` and `sunset` entries for properties, parameters
+// fieldItems renders `description`, `deprecated`, `sunset` and `unlisted` entries for properties, parameters
 // and declarations.
 func (doc jsDocInfo) fieldItems() []string {
 	items := []string{}
@@ -316,11 +319,14 @@ func (doc jsDocInfo) fieldItems() []string {
 	if doc.sunset != "" {
 		items = append(items, "sunset: "+quote(doc.sunset))
 	}
+	if doc.unlisted {
+		items = append(items, "unlisted: true")
+	}
 	return items
 }
 
 func (doc jsDocInfo) empty() bool {
-	return doc.summary == "" && doc.body == "" && len(doc.params) == 0 && !doc.hasReturns && !doc.hasDeprecated && doc.sunset == ""
+	return doc.summary == "" && doc.body == "" && len(doc.params) == 0 && !doc.hasReturns && !doc.hasDeprecated && doc.sunset == "" && !doc.unlisted
 }
 
 func jsDocForNode(file *shimast.SourceFile, node *shimast.Node) jsDocInfo {
@@ -341,7 +347,7 @@ func jsDocForNode(file *shimast.SourceFile, node *shimast.Node) jsDocInfo {
 }
 
 // typiaJsDoc converts the documentation typia collected for a checker-resolved property or type
-// into the same shape the AST parser produces. Only description, @deprecated and @sunset are kept.
+// into the same shape the AST parser produces. Only description, @deprecated, @sunset and @unlisted are kept.
 func typiaJsDoc(description *string, tags []schemametadata.IJsDocTagInfo) jsDocInfo {
 	var doc jsDocInfo
 	if description != nil {
@@ -361,6 +367,8 @@ func typiaJsDoc(description *string, tags []schemametadata.IJsDocTagInfo) jsDocI
 			if fields := strings.Fields(value); len(fields) > 0 && jsDocSunsetPattern.MatchString(fields[0]) {
 				doc.sunset = fields[0]
 			}
+		case "unlisted":
+			doc.unlisted = true
 		}
 	}
 	return doc

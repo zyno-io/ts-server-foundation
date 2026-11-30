@@ -12,6 +12,8 @@ export interface OpenApiSerializableApp {
     readonly config: BaseAppConfig;
     /** Contributors registered with `createApp({ openapi: { contributors } })`. */
     readonly openapiContributors?: readonly OpenApiContributor[];
+    /** Set with `createApp({ openapi: { unlistedExtension } })`. */
+    readonly openapiUnlistedExtension?: string;
 }
 
 /**
