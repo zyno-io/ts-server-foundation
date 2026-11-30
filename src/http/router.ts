@@ -688,7 +688,17 @@ export class HttpRouter {
         }
 
         if (apiResponseStatus !== undefined) response.statusCode = apiResponseStatus;
-        response.setHeader('content-type', 'application/json');
+
+        // A content-type the handler already set wins. A string or byte result under a
+        // non-JSON type is the body itself (e.g. XML or HTML); anything else is still
+        // JSON-encoded, just without overwriting the handler's header.
+        const presetContentType = response.getHeader('content-type');
+        if (presetContentType === undefined) {
+            response.setHeader('content-type', 'application/json');
+        } else if (!isJsonContentType(presetContentType) && (typeof result === 'string' || result instanceof Uint8Array)) {
+            response.end(result);
+            return;
+        }
         response.end(JSON.stringify(result));
     }
 
@@ -1440,4 +1450,10 @@ function annotationTypeName(annotation: string): string {
     if (annotation === 'httpQuery') return 'HttpQuery';
     if (annotation === 'httpHeader') return 'HttpHeader';
     return annotation;
+}
+
+function isJsonContentType(contentType: string | string[]): boolean {
+    const value = Array.isArray(contentType) ? contentType[0] : contentType;
+    const mediaType = (value ?? '').split(';', 1)[0].trim().toLowerCase();
+    return mediaType === 'application/json' || mediaType.endsWith('+json');
 }
