@@ -83,6 +83,7 @@ export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: Ser
     const routes = allRoutes.filter(
         route =>
             (options.includeInternal || !isInternalOpenApiRoute(route.path)) &&
+            !route.alias &&
             !isOpenApiIgnored(route.controllerClass, route.propertyKey) &&
             toOpenApiMethod(route.method)
     );

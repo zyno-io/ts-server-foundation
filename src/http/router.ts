@@ -19,6 +19,7 @@ import { getRequestHeaderForParameter } from './headers';
 import {
     getControllerMetadata,
     getFallbackControllerMetadata,
+    getRouteAliasMetadata,
     getRouteMetadata,
     getRouteParameterResolverMetadata,
     type HttpFallbackController,
@@ -67,6 +68,16 @@ export interface HttpRoutePlan {
     middlewares: HttpMiddlewareInput[];
     bodyMode: 'guarded' | 'stream';
     uploadPolicy: MultipartRequestPolicy;
+    /** Set on a route registered by `http.alias()`; absent on a canonical route. */
+    alias?: HttpRouteAliasPlan;
+}
+
+/** What an alias route (`http.alias()`) points back to. */
+export interface HttpRouteAliasPlan {
+    /** Path of the canonical route that declares the handler, with `:param` placeholders. */
+    canonicalPath: string;
+    /** The `data` passed to `http.alias()`. */
+    data?: unknown;
 }
 
 /** JSDoc written inline on a handler parameter (`/** text *\/` or `/** @deprecated ... *\/`). */
@@ -176,36 +187,51 @@ export class HttpRouter {
         if (!controller) return;
 
         for (const route of getRouteMetadata(controllerClass)) {
-            const path = joinPaths(controller.path, route.path);
-            const { regex, paramNames, segments } = compilePath(path);
-            const method = ReflectionClass.from(controllerClass).getMethod(route.propertyKey);
-            const parameters = this.compileParameters(controllerClass, route.propertyKey, route.method, paramNames);
-            if (parameters.filter(parameter => parameter.kind === 'body').length > 1) {
-                throw new Error(`Cannot declare multiple HttpBody parameters on ${controllerClass.name}.${String(route.propertyKey)}`);
+            const plan = this.buildRoutePlan(controllerClass, moduleId, route, joinPaths(controller.path, route.path), controller.middlewares);
+            this.addRoute(plan.route, plan.segments);
+            for (const alias of getRouteAliasMetadata(controllerClass, route.propertyKey)) {
+                const aliasPlan = this.buildRoutePlan(controllerClass, moduleId, route, joinPaths('', alias.path), controller.middlewares);
+                aliasPlan.route.alias = { canonicalPath: plan.route.path, ...(alias.data === undefined ? {} : { data: alias.data }) };
+                this.addRoute(aliasPlan.route, aliasPlan.segments);
             }
-            const bodyMode = parameters.some(parameter => parameter.kind === 'requestStream') ? 'stream' : 'guarded';
-            if (bodyMode === 'stream' && hasParsedBodyParameters(parameters)) {
-                throw new Error(`Cannot combine HttpRequestStream with parsed body or file parameters on ${String(route.propertyKey)}`);
-            }
-            const plan: HttpRoutePlan = {
-                method: route.method,
-                path,
-                regex,
-                paramNames,
-                controllerClass,
-                moduleId,
-                propertyKey: route.propertyKey,
-                methodName: String(route.propertyKey),
-                description: method.getDescription() || undefined,
-                docs: method.getDocs(),
-                returnType: method.getReturnType(),
-                parameters,
-                middlewares: [...controller.middlewares, ...route.middlewares],
-                bodyMode,
-                uploadPolicy: compileMultipartRequestPolicy(parameters)
-            };
-            this.addRoute(plan, segments);
         }
+    }
+
+    private buildRoutePlan(
+        controllerClass: ClassType,
+        moduleId: number | undefined,
+        route: ReturnType<typeof getRouteMetadata>[number],
+        path: string,
+        controllerMiddlewares: readonly HttpMiddlewareInput[]
+    ): { route: HttpRoutePlan; segments: RouteSegment[] } {
+        const { regex, paramNames, segments } = compilePath(path);
+        const method = ReflectionClass.from(controllerClass).getMethod(route.propertyKey);
+        const parameters = this.compileParameters(controllerClass, route.propertyKey, route.method, paramNames);
+        if (parameters.filter(parameter => parameter.kind === 'body').length > 1) {
+            throw new Error(`Cannot declare multiple HttpBody parameters on ${controllerClass.name}.${String(route.propertyKey)}`);
+        }
+        const bodyMode = parameters.some(parameter => parameter.kind === 'requestStream') ? 'stream' : 'guarded';
+        if (bodyMode === 'stream' && hasParsedBodyParameters(parameters)) {
+            throw new Error(`Cannot combine HttpRequestStream with parsed body or file parameters on ${String(route.propertyKey)}`);
+        }
+        const plan: HttpRoutePlan = {
+            method: route.method,
+            path,
+            regex,
+            paramNames,
+            controllerClass,
+            moduleId,
+            propertyKey: route.propertyKey,
+            methodName: String(route.propertyKey),
+            description: method.getDescription() || undefined,
+            docs: method.getDocs(),
+            returnType: method.getReturnType(),
+            parameters,
+            middlewares: [...controllerMiddlewares, ...route.middlewares],
+            bodyMode,
+            uploadPolicy: compileMultipartRequestPolicy(parameters)
+        };
+        return { route: plan, segments };
     }
 
     restrictControllers(controllerClasses: readonly ClassType[]): void {

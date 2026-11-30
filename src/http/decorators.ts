@@ -26,6 +26,14 @@ export interface RouteMetadata {
     middlewares: HttpMiddlewareInput[];
 }
 
+/** An extra absolute path that serves a route's handler. See `http.alias()`. */
+export interface RouteAliasMetadata {
+    /** Absolute path, not joined with the controller path. Uses the same `:param` syntax as route paths. */
+    path: string;
+    /** Opaque data for application code that reads `HttpRoutePlan.alias`. */
+    data?: unknown;
+}
+
 export interface RouteParameterResolverContext {
     token?: ClassType | string | symbol | unknown;
     route?: unknown;
@@ -63,6 +71,7 @@ const fallbackControllerMetadata = new WeakMap<ClassType, FallbackControllerMeta
 const routeMetadata = new WeakMap<object, RouteMetadata[]>();
 const controllerMiddlewareMetadata = new WeakMap<ClassType, HttpMiddlewareInput[]>();
 const routeMiddlewareMetadata = new WeakMap<object, Map<string | symbol, HttpMiddlewareInput[]>>();
+const routeAliasMetadata = new WeakMap<object, Map<string | symbol, RouteAliasMetadata[]>>();
 const routeParameterResolverMetadata = new WeakMap<ClassType, RouteParameterResolverMetadata[]>();
 
 type ControllerDecorator = ClassDecorator & {
@@ -153,6 +162,23 @@ function middleware(...items: HttpMiddlewareInput[]): ClassDecorator & MethodDec
     }) as ClassDecorator & MethodDecorator;
 }
 
+/**
+ * Serves the decorated handler at one more absolute path, for every route declared on it. The alias keeps the
+ * route's method, parameters, body, middlewares and response; only the path differs, and it is not joined with the
+ * controller path. Path parameters bind by name, so the alias must use the route's parameter names.
+ *
+ * Aliases never appear in the generated OpenAPI document. `HttpRoutePlan.alias` marks an alias route so listeners
+ * and contributors can tell it from the canonical route; `data` is passed through untouched. May be repeated.
+ */
+function alias(path: string, data?: unknown): MethodDecorator {
+    if (typeof path !== 'string' || !path.startsWith('/')) throw new Error('A route alias path must be an absolute path starting with /');
+    return ((target: object, propertyKey: string | symbol) => {
+        const map = routeAliasMetadata.get(target) ?? new Map<string | symbol, RouteAliasMetadata[]>();
+        map.set(propertyKey, [...(map.get(propertyKey) ?? []), { path, ...(data === undefined ? {} : { data }) }]);
+        routeAliasMetadata.set(target, map);
+    }) as MethodDecorator;
+}
+
 function resolveParameter(type: ClassType, resolver: RouteParameterResolverInput): ClassDecorator {
     return target => {
         const Controller = target as unknown as ClassType;
@@ -165,6 +191,7 @@ export const http = {
     controller,
     fallback,
     middleware,
+    alias,
     resolveParameter,
     GET: (path?: string) => route('GET', path),
     POST: (path?: string) => route('POST', path),
@@ -185,6 +212,10 @@ export function getFallbackControllerMetadata(controllerClass: ClassType): Fallb
 
 export function getRouteMetadata(controllerClass: ClassType): RouteMetadata[] {
     return routeMetadata.get(controllerClass.prototype) ?? [];
+}
+
+export function getRouteAliasMetadata(controllerClass: ClassType, propertyKey: string | symbol): RouteAliasMetadata[] {
+    return routeAliasMetadata.get(controllerClass.prototype)?.get(propertyKey) ?? [];
 }
 
 export function getRouteParameterResolverMetadata(controllerClass: ClassType): RouteParameterResolverMetadata[] {
