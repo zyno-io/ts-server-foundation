@@ -114,6 +114,66 @@ describe('http router', () => {
         assert.equal(invalid.statusCode, 400);
     });
 
+    it('respects a content-type the handler already set on the response', async () => {
+        @http.controller('/preset-content-type')
+        class PresetContentTypeController {
+            @http.GET('xml')
+            xml(response: HttpResponse) {
+                response.setHeader('Content-Type', 'application/xml');
+                return '<?xml version="1.0"?><Response/>';
+            }
+
+            @http.GET('bytes')
+            bytes(response: HttpResponse) {
+                response.setHeader('content-type', 'application/octet-stream');
+                return Buffer.from([1, 2, 3]);
+            }
+
+            @http.GET('json-string')
+            jsonString(response: HttpResponse) {
+                response.setHeader('content-type', 'application/problem+json; charset=utf-8');
+                return 'plain';
+            }
+
+            @http.GET('object')
+            object(response: HttpResponse) {
+                response.setHeader('content-type', 'text/plain');
+                return { ok: true };
+            }
+
+            @http.GET('default')
+            fallback() {
+                return 'plain';
+            }
+        }
+
+        process.env.APP_ENV = 'test';
+        const app = createApp({ controllers: [PresetContentTypeController] });
+
+        const xml = await app.request(HttpRequest.GET('/preset-content-type/xml'));
+        assert.equal(xml.statusCode, 200);
+        assert.equal(xml.getHeader('content-type'), 'application/xml');
+        assert.equal(xml.bodyString, '<?xml version="1.0"?><Response/>');
+
+        const bytes = await app.request(HttpRequest.GET('/preset-content-type/bytes'));
+        assert.equal(bytes.getHeader('content-type'), 'application/octet-stream');
+        assert.deepStrictEqual([...bytes.body], [1, 2, 3]);
+
+        // A preset JSON type keeps JSON encoding, so returned strings stay valid JSON.
+        const jsonString = await app.request(HttpRequest.GET('/preset-content-type/json-string'));
+        assert.equal(jsonString.getHeader('content-type'), 'application/problem+json; charset=utf-8');
+        assert.equal(jsonString.bodyString, '"plain"');
+
+        // Non-string values are still JSON encoded, but the handler's header is kept.
+        const object = await app.request(HttpRequest.GET('/preset-content-type/object'));
+        assert.equal(object.getHeader('content-type'), 'text/plain');
+        assert.equal(object.bodyString, '{"ok":true}');
+
+        const fallback = await app.request(HttpRequest.GET('/preset-content-type/default'));
+        assert.equal(fallback.getHeader('content-type'), 'application/json');
+        assert.equal(fallback.bodyString, '"plain"');
+    });
+
     it('injects an omitted optional HttpQueries parameter as undefined', async () => {
         @http.controller('/optional-queries')
         class OptionalQueriesController {

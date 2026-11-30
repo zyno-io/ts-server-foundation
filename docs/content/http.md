@@ -394,6 +394,8 @@ Multipart parsing runs before middleware for routes that declare `HttpBody<T>` o
 
 Plain returned values are JSON serialized. `undefined` ends the response; `EmptyResponse` return annotations produce status `204`.
 
+A `content-type` the handler already set on the injected `HttpResponse` is never overwritten. If that type is not JSON (`application/json` or `+json`) and the handler returns a string, `Buffer`, or `Uint8Array`, the value is written as the body unchanged. Every other returned value is still JSON serialized, under the handler's header. Without a preset header, the router sets `application/json`. Prefer `rawResponse(...)` for new code; the preset-header path exists so a handler that sets its own type is not silently re-encoded.
+
 Responses intentionally do not pass through reflected validation, DTO projection, or a reflected serialization registry. TypeScript return types provide the application contract; at runtime the router sends the value produced by the controller through ordinary `JSON.stringify`. `ApiResponse<T, Status>` affects response metadata and status handling, not runtime value validation.
 
 Use response result helpers for explicit writes:
