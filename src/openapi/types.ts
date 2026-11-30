@@ -42,7 +42,7 @@ export interface OpenApiContributor {
     }): void;
     /**
      * Called once with the finished document and every registered route, including
-     * `openapi.ignore()`d and TSF-internal routes. Throw to fail generation.
+     * `openapi.ignore()`d routes, `http.alias()` routes and TSF-internal routes. Throw to fail generation.
      */
     document?(document: OpenApiDocument, routes: readonly HttpRoutePlan[]): void;
 }

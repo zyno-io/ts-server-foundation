@@ -1528,6 +1528,80 @@ describe('http router', () => {
         });
     });
 
+    it('serves a handler at alias paths with the same parameters, middleware and method', async () => {
+        const seen: string[] = [];
+        const guard: HttpMiddlewareFunction = request => {
+            seen.push(request.path);
+        };
+
+        @http.controller('/alias-canonical')
+        class AliasController {
+            @http.alias('/alias-old/:id/view', { note: 'old' })
+            @http.alias('//alias-older/:id')
+            @http.GET('/:id')
+            @http.middleware(guard)
+            get(id: HttpPath<string>, q: HttpQuery<string> = 'none') {
+                return { id, q };
+            }
+
+            @http.alias('/alias-old/:id/save')
+            @http.POST('/:id')
+            save(id: HttpPath<string>, body: HttpBody<{ name: string }>) {
+                return { id, name: body.name };
+            }
+        }
+
+        process.env.APP_ENV = 'test';
+        const app = createApp({ controllers: [AliasController] });
+        const routes = app.router.listRoutes();
+        const aliases = routes.filter(route => route.alias);
+        assert.deepStrictEqual(
+            aliases.map(route => `${route.method} ${route.path} -> ${route.alias!.canonicalPath}`).sort(),
+            [
+                'GET /alias-old/:id/view -> /alias-canonical/:id',
+                'GET /alias-older/:id -> /alias-canonical/:id',
+                'POST /alias-old/:id/save -> /alias-canonical/:id'
+            ]
+        );
+        assert.deepStrictEqual(aliases.find(route => route.path === '/alias-old/:id/view')!.alias!.data, { note: 'old' });
+        assert.equal(routes.find(route => route.path === '/alias-canonical/:id' && route.method === 'GET')!.alias, undefined);
+
+        const canonical = await app.request(HttpRequest.GET('/alias-canonical/7?q=x'));
+        const viaAlias = await app.request(HttpRequest.GET('/alias-old/7/view?q=x'));
+        assert.equal(viaAlias.statusCode, 200);
+        assert.deepStrictEqual(viaAlias.json, canonical.json);
+        assert.deepStrictEqual((await app.request(HttpRequest.GET('/alias-older/9'))).json, { id: '9', q: 'none' });
+        assert.deepStrictEqual(seen, ['/alias-canonical/7', '/alias-old/7/view', '/alias-older/9']);
+
+        const saved = await app.request(HttpRequest.POST('/alias-old/3/save', { name: 'n' }));
+        assert.deepStrictEqual(saved.json, { id: '3', name: 'n' });
+        assert.equal((await app.request(HttpRequest.GET('/alias-old/3/save'))).statusCode, 404);
+    });
+
+    it('rejects a relative alias path and an alias that collides with another route', () => {
+        assert.throws(() => http.alias('relative'), /absolute path/);
+
+        @http.controller('/alias-taken')
+        class TakenController {
+            @http.GET('/fixed')
+            get() {
+                return {};
+            }
+        }
+
+        @http.controller('/alias-clash')
+        class ClashController {
+            @http.alias('/alias-taken/fixed')
+            @http.GET()
+            get() {
+                return {};
+            }
+        }
+
+        process.env.APP_ENV = 'test';
+        assert.throws(() => createApp({ controllers: [TakenController, ClashController] }), /Ambiguous HTTP route GET \/alias-taken\/fixed/);
+    });
+
     it('rejects duplicate literal paths and indistinguishable parameter paths', () => {
         @http.controller('/duplicate-literal')
         class FirstLiteralController {

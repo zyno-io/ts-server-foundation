@@ -35,6 +35,23 @@ Methods match exactly. A `GET` route does not implicitly handle `HEAD`; declare 
 
 When the app listens outside `APP_ENV=test`, startup output includes the registered HTTP route count, routes grouped by controller, the bound URL, and a final started line. This makes silent server starts easier to diagnose. A configured fallback controller is intentionally not included in that route count because it runs only after normal route matching fails.
 
+### Route Aliases
+
+`@http.alias(path, data?)` serves a handler at one more absolute path, for every route declared on it. The alias keeps the route's method, parameters, body, middleware and response. Its path is not joined with the controller path, and path parameters bind by name, so use the route's parameter names. Repeat the decorator for several aliases.
+
+```ts
+@http.controller('/receipts')
+class ReceiptController {
+    @http.alias('/public/sales/tabs/:tabId/receipt', { deprecated: true })
+    @http.GET('/:tabId')
+    getReceipt(tabId: HttpPath<string>) {
+        return { tabId };
+    }
+}
+```
+
+Aliases take part in route matching and conflict detection like any route, so an alias that collides with another route fails at registration with the usual `Ambiguous HTTP route` error. They are never part of the generated OpenAPI document, and they do not change the canonical operation's `operationId`. An alias route's plan carries `alias: { canonicalPath, data }`, so workflow listeners and OpenAPI contributors can tell it apart from the canonical route; `data` is passed through untouched. `getRouteAliasMetadata(controllerClass, propertyKey)` lists the aliases declared on a handler.
+
 ## HTTP Runtime
 
 HTTP server operations live on `app.http`, not directly on `App`:

@@ -965,6 +965,16 @@ class OpenApiIgnoredController {
     }
 }
 
+@http.controller('/aliased')
+class OpenApiAliasedController {
+    @http.alias('/aliased-old/:id')
+    @http.GET('/:id')
+    async get(id: HttpPath<string>): Promise<OpenApiUserDto> {
+        void id;
+        return new OpenApiUserDto();
+    }
+}
+
 @http.controller('/imported-generic')
 class OpenApiImportedGenericController {
     @openapi.errors<OpenApiImportedGenericError<'provider_rejected' | 'retry_later'>>(422)
@@ -1001,7 +1011,7 @@ afterEach(async () => {
 describe('openapi', () => {
     it('merges OpenAPI-only response metadata and excludes ignored controllers and routes', () => {
         const app = createApp({
-            controllers: [OpenApiDecoratorController, OpenApiIgnoredController, OpenApiImportedGenericController],
+            controllers: [OpenApiDecoratorController, OpenApiIgnoredController, OpenApiImportedGenericController, OpenApiAliasedController],
             enableHealthcheck: false
         });
 
@@ -1027,6 +1037,8 @@ describe('openapi', () => {
         assert.equal(override.responses['422'].description, 'Unprocessable Entity');
         assert.equal(doc.paths['/decorated/hidden'], undefined);
         assert.equal(doc.paths['/hidden-controller'], undefined);
+        assert.equal(doc.paths['/aliased-old/{id}'], undefined);
+        assert.equal(doc.paths['/aliased/{id}'].get!.operationId, 'getOpenApiAliasedGet');
 
         const importedGenericError = resolveSchemaObject(
             doc,
