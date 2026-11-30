@@ -1903,12 +1903,15 @@ func withoutJsDocFields(expr string) string {
 }
 
 // jsDocFieldEnd reports the end of a `, description: "..."`, `, deprecated: "..."` or
-// `, sunset: "..."` field that starts at index, outside any string.
+// `, sunset: "..."` or `, unlisted: true` field that starts at index, outside any string.
 func jsDocFieldEnd(expr string, index int) (int, bool) {
 	for _, key := range []string{", description: \"", ", deprecated: \"", ", sunset: \""} {
 		if strings.HasPrefix(expr[index:], key) {
 			return quotedStringEnd(expr, index+len(key)-1), true
 		}
+	}
+	if strings.HasPrefix(expr[index:], ", unlisted: true") {
+		return index + len(", unlisted: true"), true
 	}
 	return 0, false
 }

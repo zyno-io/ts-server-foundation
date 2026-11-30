@@ -81,6 +81,22 @@ func TestParseJsDocTags(t *testing.T) {
 	}
 }
 
+func TestParseJsDocUnlisted(t *testing.T) {
+	doc := parseJsDoc("/**\n * Internal flag.\n * @unlisted\n */")
+	if !doc.unlisted {
+		t.Fatal("unlisted not parsed")
+	}
+	if got := strings.Join(doc.fieldItems(), "|"); got != `description: "Internal flag."|unlisted: true` {
+		t.Fatalf("fieldItems = %q", got)
+	}
+	if parseJsDoc("/** @unlisted */").empty() {
+		t.Fatal("a doc with @unlisted is not empty")
+	}
+	if parseJsDoc("/** Plain. */").unlisted {
+		t.Fatal("unlisted set without the tag")
+	}
+}
+
 func TestParseJsDocSingleLineAndEmpty(t *testing.T) {
 	if got := parseJsDoc("/** Short text. */"); got.summary != "Short text." || got.body != "" {
 		t.Fatalf("single-line doc = %+v", got)
@@ -132,6 +148,11 @@ export class Thing {
 	 * @sunset 2027-02-03
 	 */
 	name?: string;
+	/**
+	 * Staff only.
+	 * @unlisted
+	 */
+	staffNote?: string;
 
 	/**
 	 * Rename.
@@ -190,6 +211,7 @@ export type Alias = { a: string };
 		`typeName: "Thing", description: "A thing.\n\nLonger text."`,
 		`name: "id", type: {kind: 7}, optional: false, description: "The id.", deprecated: "use uid"`,
 		`name: "name", type: {kind: 6}, optional: true, description: "Display name.", sunset: "2027-02-03"`,
+		`name: "staffNote", type: {kind: 6}, optional: true, description: "Staff only.", unlisted: true`,
 		`description: "Rename.", docs: {body: "Details.", params: {"value": "The new name."}, returns: "nothing"}`,
 		`{name: "value", type: {kind: 6}, optional: false, default: false, description: "The value."}`,
 		`{name: "legacy", type: {kind: 6}, optional: true, default: false, deprecated: "stop"}`,

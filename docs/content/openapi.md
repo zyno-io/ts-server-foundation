@@ -465,7 +465,19 @@ interface Widget {
 }
 ```
 
-When a property's schema is a reference to a component, `description`, `deprecated` and `x-sunset` are written next to `$ref` (OpenAPI 3.1 allows this); the reference is not wrapped in `allOf`:
+`@unlisted` on a property sets `x-darban-visibility: unlisted` on its schema. The Darban gateway leaves such a property, and its `required` entry, out of the composed document, so use it for fields that are not part of the public API, such as administrator-only ones. It does nothing for a service that does not run behind Darban, and it is ignored on operations and parameters.
+
+```ts
+interface Widget {
+    /**
+     * Internal routing hint.
+     * @unlisted
+     */
+    shard?: string;
+}
+```
+
+When a property's schema is a reference to a component, `description`, `deprecated`, `x-sunset` and `x-darban-visibility` are written next to `$ref` (OpenAPI 3.1 allows this); the reference is not wrapped in `allOf`:
 
 ```yaml
 previous:

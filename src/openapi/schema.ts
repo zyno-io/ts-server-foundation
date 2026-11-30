@@ -32,6 +32,8 @@ export interface OpenApiTypeProperty {
     description?: string;
     deprecated?: string;
     sunset?: string;
+    /** `@unlisted`: the property is hidden from the published reference. */
+    unlisted?: boolean;
 }
 
 interface TaggedObjectUnion {
@@ -46,6 +48,8 @@ export interface OpenApiDocFields {
     deprecated?: string;
     /** `@sunset` date (YYYY-MM-DD). */
     sunset?: string;
+    /** `@unlisted`: sets `x-darban-visibility: unlisted`, which the Darban gateway honors by dropping the property. */
+    unlisted?: boolean;
 }
 
 /** Combines a description with the `**Deprecated:** <text>` paragraph used for deprecated items. */
@@ -64,6 +68,7 @@ export function applyOpenApiDocFields<T extends OpenApiSchemaObject | OpenApiRef
     if (description) schema.description = description;
     if (fields.deprecated !== undefined) (schema as OpenApiSchemaObject).deprecated = true;
     if (fields.sunset) (schema as OpenApiSchemaObject)['x-sunset'] = fields.sunset;
+    if (fields.unlisted) (schema as OpenApiSchemaObject)['x-darban-visibility'] = 'unlisted';
     return schema;
 }
 
@@ -112,7 +117,8 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
                 required: !property.isOptional(),
                 description: property.getDescription() || undefined,
                 deprecated: property.getDeprecated(),
-                sunset: property.getSunset()
+                sunset: property.getSunset(),
+                unlisted: property.isUnlisted() || undefined
             }));
     }
 
@@ -125,7 +131,8 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
                 required: property.optional !== true && !allowsUndefined(property.type),
                 description: property.description,
                 deprecated: property.deprecated,
-                sunset: property.sunset
+                sunset: property.sunset,
+                unlisted: property.unlisted
             }));
     }
 
@@ -709,7 +716,8 @@ function collectObjectLiteralProperties(type: TypeObjectLiteral, seen = new Set<
                 optional: property.required ? undefined : true,
                 description: property.description,
                 deprecated: property.deprecated,
-                sunset: property.sunset
+                sunset: property.sunset,
+                unlisted: property.unlisted
             }))
         );
     }

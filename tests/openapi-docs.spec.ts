@@ -1244,3 +1244,98 @@ describe('inline object arrays, readonly index signatures and neighboring commen
         assert.equal(description(cls, 'c'), 'Class c doc.');
     });
 });
+
+class UnlistedInner {
+    value!: string;
+}
+
+interface UnlistedShape {
+    /** Visible. */
+    shown: string;
+    /**
+     * Staff only.
+     * @unlisted
+     */
+    hiddenInInterface?: string;
+}
+
+type UnlistedAlias = {
+    /** @unlisted */
+    hiddenInAlias: number;
+    shown: number;
+};
+
+class UnlistedRecord {
+    /** Visible. */
+    shown!: string;
+    /**
+     * Sysadmin notes.
+     * @unlisted
+     */
+    hidden?: string;
+    /** @unlisted */
+    hiddenRef?: UnlistedInner;
+    /**
+     * @deprecated Use shown.
+     * @unlisted
+     */
+    hiddenAndDeprecated?: string;
+}
+
+@http.controller('/unlisted')
+class UnlistedController {
+    @http.GET()
+    async get(): Promise<{ record: UnlistedRecord; shape: UnlistedShape; alias: UnlistedAlias }> {
+        return { record: new UnlistedRecord(), shape: { shown: '' }, alias: { hiddenInAlias: 1, shown: 1 } };
+    }
+
+    @http.POST()
+    async create(
+        body: HttpBody<{
+            /** @unlisted */
+            internalFlag?: boolean;
+            name: string;
+        }>
+    ): Promise<void> {
+        void body;
+    }
+}
+
+describe('openapi @unlisted property tag', () => {
+    const doc = documentFor(UnlistedController);
+    const schemas = doc.components!.schemas!;
+
+    it('marks class properties with x-darban-visibility', () => {
+        const record = schemas.UnlistedRecord;
+        assert.equal(asSchema(record.properties?.hidden)['x-darban-visibility'], 'unlisted');
+        assert.equal(asSchema(record.properties?.hidden).description, 'Sysadmin notes.');
+        assert.equal(asSchema(record.properties?.shown)['x-darban-visibility'], undefined);
+        assert.equal(asSchema(record.properties?.hiddenAndDeprecated)['x-darban-visibility'], 'unlisted');
+        assert.equal(asSchema(record.properties?.hiddenAndDeprecated).deprecated, true);
+    });
+
+    it('keeps the marker next to $ref', () => {
+        assert.deepStrictEqual(schemas.UnlistedRecord.properties?.hiddenRef, {
+            $ref: '#/components/schemas/UnlistedInner',
+            'x-darban-visibility': 'unlisted'
+        });
+    });
+
+    it('marks interface and alias members', () => {
+        assert.equal(asSchema(schemas.UnlistedShape.properties?.hiddenInInterface)['x-darban-visibility'], 'unlisted');
+        assert.equal(asSchema(schemas.UnlistedShape.properties?.shown)['x-darban-visibility'], undefined);
+        assert.equal(asSchema(schemas.UnlistedAlias.properties?.hiddenInAlias)['x-darban-visibility'], 'unlisted');
+    });
+
+    it('marks members of inline object literals', () => {
+        const body = asSchema(doc.paths['/unlisted'].post!.requestBody!.content['application/json'].schema);
+        assert.equal(asSchema(body.properties?.internalFlag)['x-darban-visibility'], 'unlisted');
+        assert.equal(asSchema(body.properties?.name)['x-darban-visibility'], undefined);
+    });
+
+    it('exposes the tag through reflection', () => {
+        const reflection = ReflectionClass.from(UnlistedRecord);
+        assert.equal(reflection.getProperty('hidden').isUnlisted(), true);
+        assert.equal(reflection.getProperty('shown').isUnlisted(), false);
+    });
+});
