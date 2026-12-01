@@ -79,6 +79,11 @@ type interfaceInfo struct {
 	pos        int
 	source     string
 	doc        jsDocInfo
+
+	textNameEnd   int
+	textBodyStart int
+	textBodyEnd   int
+	propertyDocs  []utilityProperty
 }
 
 type enumInfo struct {

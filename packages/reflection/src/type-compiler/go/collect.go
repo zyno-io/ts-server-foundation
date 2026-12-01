@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -228,6 +229,7 @@ func collectTextDeclarations(info *fileInfo) {
 		params, defaults := interfaceTypeParametersFromHeader(header)
 		info.interfaces[name] = append(info.interfaces[name], interfaceInfo{
 			body: body, params: params, defaults: defaults, extends: interfaceExtendsFromHeader(header), exported: exported, pos: start, source: "text",
+			textNameEnd: afterName, textBodyStart: open + 1, textBodyEnd: close,
 		})
 		search = close + 1
 	}
@@ -259,10 +261,27 @@ func collectTextDeclarations(info *fileInfo) {
 }
 
 func collectAstDeclarations(info *fileInfo, reg *registry) {
+	var docCandidates []*shimast.Node
+	var conflictingNames map[string]bool
 	var walk func(*shimast.Node)
 	walk = func(node *shimast.Node) {
 		if node == nil {
 			return
+		}
+		switch node.Kind {
+		case shimast.KindTypeAliasDeclaration, shimast.KindTypeParameter, shimast.KindModuleDeclaration,
+			shimast.KindClassDeclaration, shimast.KindClassExpression, shimast.KindEnumDeclaration,
+			shimast.KindImportClause, shimast.KindImportSpecifier, shimast.KindImportEqualsDeclaration, shimast.KindNamespaceImport,
+			shimast.KindVariableDeclaration, shimast.KindBindingElement, shimast.KindParameter, shimast.KindFunctionDeclaration:
+			if name := node.Name(); name != nil && (name.Kind == shimast.KindIdentifier || name.Kind == shimast.KindStringLiteral) {
+				key := name.Text()
+				if len(info.interfaces[key]) != 0 {
+					if conflictingNames == nil {
+						conflictingNames = make(map[string]bool)
+					}
+					conflictingNames[key] = true
+				}
+			}
 		}
 		if node.Kind == shimast.KindClassDeclaration {
 			if class := classFromNode(info, node); class != nil {
@@ -284,6 +303,10 @@ func collectAstDeclarations(info *fileInfo, reg *registry) {
 				if index := textInterfaceDeclarationNearIndex(info.interfaces[name], node.Pos()); index >= 0 {
 					info.interfaces[name][index] = decl
 				} else {
+					if decls := info.interfaces[name]; len(decls) == 1 && decls[0].source == "text" &&
+						node.Parent == info.file.AsNode() {
+						docCandidates = append(docCandidates, node)
+					}
 					info.interfaces[name] = append(info.interfaces[name], decl)
 				}
 			}
@@ -294,6 +317,57 @@ func collectAstDeclarations(info *fileInfo, reg *registry) {
 		})
 	}
 	walk(info.file.AsNode())
+	for _, node := range docCandidates {
+		name := node.Name().Text()
+		decls := info.interfaces[name]
+		// A second interface anywhere in the file either appended another entry or
+		// replaced the text entry. In either case the original pair is ineligible.
+		if !conflictingNames[name] && len(decls) == 2 && decls[0].source == "text" {
+			copyInterfaceDocs(&decls[0], decls[1], node)
+		}
+	}
+}
+
+func copyInterfaceDocs(text *interfaceInfo, ast interfaceInfo, node *shimast.Node) {
+	members := node.AsInterfaceDeclaration().Members
+	if members == nil || text.textNameEnd != node.Name().End() ||
+		text.textBodyStart != members.Pos() || text.textBodyEnd != node.End()-1 ||
+		len(members.Nodes) != len(ast.properties) {
+		return
+	}
+	if ast.doc.empty() {
+		hasMemberDoc := false
+		for _, prop := range ast.properties {
+			if !prop.doc.empty() {
+				hasMemberDoc = true
+				break
+			}
+		}
+		if !hasMemberDoc {
+			return
+		}
+	}
+	props := propertiesFromBody(text.body)
+	if len(props) != len(ast.properties) {
+		return
+	}
+	for i, member := range members.Nodes {
+		name := member.Name()
+		if name == nil {
+			return
+		}
+		switch name.Kind {
+		case shimast.KindIdentifier, shimast.KindStringLiteral, shimast.KindNumericLiteral:
+			if props[i].name != name.Text() {
+				return
+			}
+		default:
+			return
+		}
+		props[i].doc = ast.properties[i].doc
+	}
+	text.doc = ast.doc
+	text.propertyDocs = props
 }
 
 func hasTextInterfaceDeclarationNear(decls []interfaceInfo, pos int) bool {
@@ -640,7 +714,16 @@ func interfaceOwnProperties(info *fileInfo, decl interfaceInfo) []utilityPropert
 	if len(decl.properties) != 0 {
 		return withUtilityPropertyOwner(decl.properties, info)
 	}
-	return withUtilityPropertyOwner(propertiesFromBody(decl.body), info)
+	props := propertiesFromBody(decl.body)
+	// Generic substitution can change the keys in the legacy body.
+	if len(decl.propertyDocs) != 0 && slices.EqualFunc(props, decl.propertyDocs, func(a, b utilityProperty) bool {
+		return a.name == b.name
+	}) {
+		for i := range props {
+			props[i].doc = decl.propertyDocs[i].doc
+		}
+	}
+	return withUtilityPropertyOwner(props, info)
 }
 
 func instantiateInterfaceReference(decl interfaceInfo, reference string) interfaceInfo {
