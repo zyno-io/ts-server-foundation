@@ -171,6 +171,9 @@ function validateValue(value: unknown, type: Type, path = ''): ValidatorError[] 
         }
         if (Target === Date) {
             // Built-ins can carry validation annotations but do not have project metadata.
+            if (requiresValidDate(concrete) && (!(value instanceof Date) || !Number.isFinite(value.getTime()))) {
+                errors.push(new ValidatorError('type', 'The value must be a valid date.', path));
+            }
         } else {
             const reflection = ReflectionClass.from(Target);
             const record = value as Record<string, unknown>;
@@ -223,6 +226,10 @@ function validateValue(value: unknown, type: Type, path = ''): ValidatorError[] 
     }
 
     return errors;
+}
+
+function requiresValidDate(type: Type): boolean {
+    return (type as Type & { validateDate?: true }).validateDate === true;
 }
 
 function deserializeValue(value: unknown, type: Type, coerceNumberLiterals = true): unknown {
@@ -289,7 +296,10 @@ function deserializeValue(value: unknown, type: Type, coerceNumberLiterals = tru
     } else if (concrete.kind === ReflectionKind.class) {
         const Target = tryResolveClassType(concrete.classType);
         if (!Target) return deserializer.apply(type, value);
-        if (Target === Date) return deserializer.apply(type, value instanceof Date ? value : new Date(value as any));
+        if (Target === Date) {
+            if (requiresValidDate(concrete) && typeof value !== 'string' && !(value instanceof Date)) return deserializer.apply(type, value);
+            return deserializer.apply(type, value instanceof Date ? value : new Date(value as any));
+        }
         if (typeof value !== 'object') return deserializer.apply(type, value);
         const output = new Target() as Record<string, unknown>;
         const input = value as Record<string, unknown>;

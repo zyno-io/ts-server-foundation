@@ -82,7 +82,11 @@ func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) (e
 		return "{kind: 2, typeName: " + quote(raw) + "}"
 	}
 	if parts := nonEmptyParts(splitTop(raw, "|")); len(parts) > 1 {
-		return "{kind: 12, types: [" + mapJoin(parts, func(part string) string { return typeExprCtx(info, reg, part, ctx) }) + "]}"
+		types := make([]string, len(parts))
+		for i, part := range parts {
+			types[i] = typeExprCtx(info, reg, part, ctx)
+		}
+		return indexedUnionExpr(types)
 	}
 	if parts := nonEmptyParts(splitTop(raw, "&")); len(parts) > 1 {
 		return "{kind: 13, types: [" + mapJoin(parts, func(part string) string { return typeExprCtx(info, reg, part, ctx) }) + "]}"
@@ -115,7 +119,7 @@ func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) (e
 		return expr
 	}
 	if name, args, ok := generic(raw); ok {
-		return genericTypeExpr(info, reg, name, args, ctx)
+		return genericTypeExpr(info, reg, raw, name, args, ctx)
 	}
 	if isUnsupportedTypeSyntax(raw) {
 		return "{kind: 2, typeName: " + quote(raw) + "}"
@@ -157,7 +161,7 @@ func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) (e
 	return "{kind: 16, typeName: " + quote(raw) + ", classType: () => " + runtimeValueExpr(info, reg, raw) + "}"
 }
 
-func genericTypeExpr(info *fileInfo, reg *registry, name string, args []string, ctx *typeContext) string {
+func genericTypeExpr(info *fileInfo, reg *registry, raw string, name string, args []string, ctx *typeContext) string {
 	switch name {
 	case "Array", "ReadonlyArray":
 		return "{kind: 14, type: " + typeExprCtx(info, reg, firstArg(args), ctx) + "}"
@@ -168,9 +172,9 @@ func genericTypeExpr(info *fileInfo, reg *registry, name string, args []string, 
 	case "NonNullable":
 		source := firstArg(args)
 		if resolved, owner, ok := resolveTypeText(info, reg, source, ctx); ok {
-			return typeExprCtx(owner, reg, nonNullableTypeText(resolved), ctx)
+			return nonNullableIndexedAccessExpr(info, reg, owner, resolved, raw, ctx)
 		}
-		return typeExprCtx(info, reg, nonNullableTypeText(source), ctx)
+		return nonNullableIndexedAccessExpr(info, reg, info, source, raw, ctx)
 	case "ApiResponse":
 		bodyType := typeExprCtx(info, reg, firstArg(args), ctx)
 		statusType := literalArg("200")
@@ -313,7 +317,11 @@ func genericTypeExpr(info *fileInfo, reg *registry, name string, args []string, 
 			// Let the type encoder classify the instantiated body. Its supported
 			// object, tuple, array, and generic syntax also contains brackets and
 			// colons; the unsupported-syntax fallback runs after those cases.
-			return withTypeName(typeExprCtx(owner, reg, out, ctx), name)
+			legacy := typeExprFromResolvedText(owner, reg, out, ctx)
+			if expr, ok := indexedTupleAliasExpr(info, reg, owner, alias, raw, out, legacy, ctx); ok {
+				return withTypeName(expr, name)
+			}
+			return withTypeName(legacy, name)
 		}
 		if decl, owner, _, ok := resolveInterfaceDeclRefAt(info, reg, name, ctx.pos); ok {
 			return interfaceObjectLiteralExpr(owner, reg, name, instantiateInterfaceDecl(decl, args), ctx)
@@ -554,6 +562,9 @@ func renderUtilityProperty(info *fileInfo, reg *registry, prop utilityProperty, 
 		owner = prop.owner
 	}
 	t := internalTypeExprForNodeCtx(owner, reg, prop.typeText, prop.typeNode, ctx)
+	if ctx != nil && ctx.resolveIndexedAccess && prop.indexedAccessNode != nil {
+		t = indexedTextPropertyFallback(owner, reg, prop, t, ctx)
+	}
 	if prop.optional {
 		t = "{kind: 12, types: [" + t + ", {kind: 4}]}"
 	}
@@ -577,6 +588,9 @@ func renderPreferredUtilityProperty(info *fileInfo, reg *registry, prop utilityP
 		t = internalTypeExprForNode(owner, reg, prop.typeText, prop.typeNode, pos)
 	} else {
 		t = typeExprForNodePreferred(owner, reg, prop.typeText, prop.typeNode, pos, true)
+	}
+	if prop.indexedAccessNode != nil {
+		t = indexedTextPropertyFallback(owner, reg, prop, t, &typeContext{seen: map[string]bool{}, pos: pos})
 	}
 	if prop.optional {
 		t = "{kind: 12, types: [" + t + ", {kind: 4}]}"
@@ -827,17 +841,35 @@ func indexedAccessTypeExpr(info *fileInfo, reg *registry, raw string, ctx *typeC
 	}
 	if propertyName, ok := indexedAccessPropertyName(index); ok {
 		if propertyType, owner, ok := propertyTypeText(info, reg, source, propertyName, ctx); ok {
-			return typeExprCtx(owner, reg, propertyType, ctx), true
+			return indexedPropertyTextExpr(info, reg, owner, raw, propertyType, ctx), true
 		}
-		return "{kind: 2, typeName: " + quote(raw) + "}", true
 	}
 	if strings.TrimSpace(index) == "number" {
 		if elementType, owner, ok := arrayElementTypeText(info, reg, source, ctx); ok {
-			return typeExprCtx(owner, reg, elementType, ctx), true
+			return typeExprFromResolvedText(owner, reg, elementType, ctx), true
 		}
-		return "{kind: 2, typeName: " + quote(raw) + "}", true
+	}
+	if node := indexedFallbackNode(info, reg, ctx, raw, shimast.KindIndexedAccessType); node != nil {
+		if expr, ok := checkerIndexedAccessExpr(reg, node, node); ok {
+			return expr, true
+		}
 	}
 	return "{kind: 2, typeName: " + quote(raw) + "}", true
+}
+
+func typeExprFromResolvedText(owner *fileInfo, reg *registry, raw string, ctx *typeContext) string {
+	// The selected text came from another declaration or a text transformation.
+	// It cannot use a similarly spelled node from the original access.
+	previous := ctx.indexedAccessNodes
+	ctx.indexedAccessNodes = nil
+	defer func() { ctx.indexedAccessNodes = previous }()
+	return typeExprCtx(owner, reg, raw, ctx)
+}
+
+type propertyLookup struct {
+	file     *fileInfo
+	source   string
+	property string
 }
 
 func resolveTypeText(info *fileInfo, reg *registry, raw string, ctx *typeContext) (string, *fileInfo, bool) {
@@ -870,12 +902,32 @@ func resolveTypeText(info *fileInfo, reg *registry, raw string, ctx *typeContext
 }
 
 func propertyTypeText(info *fileInfo, reg *registry, source string, propertyName string, ctx *typeContext) (string, *fileInfo, bool) {
-	source = strings.TrimSpace(trimParens(source))
-	if resolved, owner, ok := resolveTypeText(info, reg, source, ctx); ok && strings.TrimSpace(resolved) != source {
-		return propertyTypeText(owner, reg, resolved, propertyName, ctx)
+	if ctx.propertyLookups == nil {
+		ctx.propertyLookups = map[propertyLookup]bool{}
 	}
-	if strings.HasSuffix(source, "[]") {
-		return propertyTypeText(info, reg, strings.TrimSpace(strings.TrimSuffix(source, "[]")), propertyName, ctx)
+	var lookups []propertyLookup
+	defer func() {
+		for _, lookup := range lookups {
+			delete(ctx.propertyLookups, lookup)
+		}
+	}()
+	for {
+		source = strings.TrimSpace(trimParens(source))
+		lookup := propertyLookup{info, source, propertyName}
+		if ctx.propertyLookups[lookup] {
+			return "", nil, false
+		}
+		ctx.propertyLookups[lookup] = true
+		lookups = append(lookups, lookup)
+		if resolved, owner, ok := resolveTypeText(info, reg, source, ctx); ok && strings.TrimSpace(resolved) != source {
+			info, source = owner, resolved
+			continue
+		}
+		if strings.HasSuffix(source, "[]") {
+			source = strings.TrimSuffix(source, "[]")
+			continue
+		}
+		break
 	}
 	if parts := splitTop(source, "&"); len(parts) > 1 {
 		propertyType := ""

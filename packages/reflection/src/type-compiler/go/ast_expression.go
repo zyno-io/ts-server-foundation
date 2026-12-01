@@ -16,6 +16,8 @@ const (
 	runtimeImportPlaceholderName    = "__tsf_runtime_import__"
 	runtimeNamespacePlaceholderName = "__tsf_runtime_namespace__"
 	runtimeAliasPlaceholderName     = "__tsf_runtime_alias__"
+	indexedDatePlaceholderName      = "__tsf_indexed_date__"
+	indexedDateGuardName            = "__tsf_indexed_date_guard__"
 )
 
 type expressionTemplate struct {
@@ -72,6 +74,8 @@ func validateRuntimePlaceholders(node *shimast.Node) error {
 					expected = 2
 				case runtimeAliasPlaceholderName:
 					expected = 3
+				case indexedDatePlaceholderName:
+					expected = 0
 				}
 				if expected >= 0 {
 					if call.Arguments == nil || len(call.Arguments.Nodes) != expected {
@@ -106,6 +110,22 @@ func (template expressionTemplate) materialize(ec *shimprinter.EmitContext, impo
 		if node == nil {
 			return nil
 		}
+		if node.Kind == shimast.KindObjectLiteralExpression {
+			literal := node.AsObjectLiteralExpression()
+			for i, property := range literal.Properties.Nodes {
+				if isIndexedDateGuard(property) {
+					// Reject the entire access if the consumer cannot bind a Date
+					// used anywhere in the checked projection.
+					if !imports.canBindIndexedDate() {
+						return indexedDateFallback(ec, literal)
+					}
+					properties := append([]*shimast.Node{}, literal.Properties.Nodes[:i]...)
+					properties = append(properties, literal.Properties.Nodes[i+1:]...)
+					node = ec.Factory.UpdateObjectLiteralExpression(literal, ec.Factory.NewNodeList(properties), literal.MultiLine)
+					break
+				}
+			}
+		}
 		if replacement := materializeRuntimePlaceholder(node, imports); replacement != nil {
 			return replacement
 		}
@@ -116,6 +136,37 @@ func (template expressionTemplate) materialize(ec *shimprinter.EmitContext, impo
 		panic("tsf metadata compiler: runtime placeholder survived AST materialization")
 	}
 	return result
+}
+
+func indexedDateFallback(ec *shimprinter.EmitContext, literal *shimast.ObjectLiteralExpression) *shimast.Node {
+	expr := "{kind: 2}"
+	for _, property := range literal.Properties.Nodes {
+		name := property.Name()
+		if property.Kind == shimast.KindPropertyAssignment && name != nil && name.Text() == "openApiLegacyTypeName" {
+			if value := property.AsPropertyAssignment().Initializer; value != nil && shimast.IsStringLiteral(value) {
+				expr = "{kind: 2, typeName: " + quote(value.Text()) + "}"
+			}
+			break
+		}
+	}
+	template, err := parseExpressionTemplate(expr)
+	if err != nil {
+		panic(err)
+	}
+	return ec.Factory.DeepCloneNode(template.parsed)
+}
+
+func isIndexedDateGuard(property *shimast.Node) bool {
+	if property.Kind != shimast.KindPropertyAssignment {
+		return false
+	}
+	name := property.Name()
+	value := property.AsPropertyAssignment().Initializer
+	if name == nil || name.Kind != shimast.KindIdentifier || name.Text() != indexedDateGuardName || value == nil || value.Kind != shimast.KindCallExpression {
+		return false
+	}
+	callee := value.AsCallExpression().Expression
+	return callee != nil && callee.Kind == shimast.KindIdentifier && callee.Text() == indexedDatePlaceholderName
 }
 
 func materializeRuntimePlaceholder(node *shimast.Node, imports *astImportRegistry) *shimast.Node {
@@ -172,7 +223,7 @@ func containsRuntimePlaceholder(node *shimast.Node) bool {
 		}
 		if current.Kind == shimast.KindIdentifier {
 			name := current.Text()
-			if name == runtimeImportPlaceholderName || name == runtimeNamespacePlaceholderName || name == runtimeAliasPlaceholderName {
+			if name == runtimeImportPlaceholderName || name == runtimeNamespacePlaceholderName || name == runtimeAliasPlaceholderName || name == indexedDatePlaceholderName {
 				found = true
 				return
 			}

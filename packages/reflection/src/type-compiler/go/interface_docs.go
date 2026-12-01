@@ -339,6 +339,32 @@ func (c *interfaceDocCandidate) fields(index int) string {
 	return fields
 }
 
+// Keep the source offsets while making deferred docs valid shorthand properties
+// for the indexed-access parser. The original tokens are kept for emission.
+func maskRecoveredDocs(expr string) string {
+	start := strings.Index(expr, recoveredDocStart)
+	if start < 0 {
+		return expr
+	}
+	masked := []byte(expr)
+	for start >= 0 {
+		payload := start + len(recoveredDocStart)
+		size := strings.IndexByte(expr[payload:], 0)
+		if size < 0 {
+			break
+		}
+		next := payload + size + 1
+		for i := start; i < next; i++ {
+			masked[i] = '_'
+		}
+		start = strings.Index(expr[next:], recoveredDocStart)
+		if start >= 0 {
+			start += next
+		}
+	}
+	return string(masked)
+}
+
 func withoutRecoveredDocs(expr string) string {
 	return (*interfaceDocRecovery)(nil).render(expr, nil)
 }

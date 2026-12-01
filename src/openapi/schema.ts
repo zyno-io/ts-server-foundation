@@ -27,6 +27,168 @@ export interface OpenApiSchemaContext {
     unlistedExtension: string;
 }
 
+// Keep every descendant of a checked projection inline while sharing the
+// caller's options. Entering the scope does not reserve any component names.
+const inlineSchemaContexts = new WeakSet<OpenApiSchemaContext>();
+
+// The compiler emits these fields on recovered indexed projections.
+type IndexedProjection = Type & {
+    openApiInline?: boolean;
+    openApiLegacyTypeName?: string;
+};
+
+function isInlineOpenApiType(type: IndexedProjection): boolean {
+    const inline = type.annotations?.['openapi:inline'];
+    return type.openApiInline === true || (inline?.kind === ReflectionKind.literal && inline.literal === true);
+}
+
+type ComponentKey = object | string;
+
+interface LegacyComponentPass {
+    metadata: WeakMap<object, object>;
+    names: Map<string, Map<ComponentKey, string>>;
+    hasInferredTypes: boolean;
+}
+
+interface InferredComponentPass {
+    legacy: OpenApiSchemaContext;
+    groups: Map<string, { baseName: string; legacyName?: string }>;
+    references: Set<OpenApiReferenceObject>;
+    discriminators: Set<OpenApiDiscriminatorObject>;
+}
+
+const legacyComponentPasses = new WeakMap<OpenApiSchemaContext, LegacyComponentPass>();
+const inferredComponentPasses = new WeakMap<OpenApiSchemaContext, InferredComponentPass>();
+
+// The caller renders the same routes in the same order in both passes.
+export function prepareOpenApiSchemas<T>(
+    options: { unlistedExtension?: string },
+    render: (context: OpenApiSchemaContext) => T
+): { schemas: Record<string, OpenApiSchemaObject>; result: T } {
+    const legacy = createOpenApiSchemaContext(options);
+    const legacyPass: LegacyComponentPass = { metadata: new WeakMap(), names: new Map(), hasInferredTypes: false };
+    legacyComponentPasses.set(legacy, legacyPass);
+    const baseline = render(legacy);
+    if (!legacyPass.hasInferredTypes) return { schemas: legacy.schemas, result: baseline };
+
+    const context = createOpenApiSchemaContext(options);
+    const pass: InferredComponentPass = { legacy, groups: new Map(), references: new Set(), discriminators: new Set() };
+    inferredComponentPasses.set(context, pass);
+    const result = render(context);
+    finalizeComponentNames(context, pass);
+    return { schemas: context.schemas, result };
+}
+
+function legacyMetadata(value: unknown, pass: LegacyComponentPass): unknown {
+    if (!value || typeof value !== 'object') return value;
+    const known = pass.metadata.get(value);
+    if (known) return known;
+    const projection = value as IndexedProjection;
+    if (isReflectedType(value) && projection.openApiInline) {
+        pass.hasInferredTypes = true;
+        const unknown = { kind: ReflectionKind.unknown, typeName: projection.openApiLegacyTypeName };
+        pass.metadata.set(value, unknown);
+        return unknown;
+    }
+    if (Array.isArray(value)) {
+        const array: unknown[] = [];
+        pass.metadata.set(value, array);
+        for (const item of value) array.push(legacyMetadata(item, pass));
+        return array;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    const clone: Record<string, unknown> = {};
+    pass.metadata.set(value, clone);
+    pass.metadata.set(clone, clone);
+    for (const [key, child] of Object.entries(value)) {
+        Object.defineProperty(clone, key, { value: legacyMetadata(child, pass), writable: true, enumerable: true, configurable: true });
+    }
+    return clone;
+}
+
+function schemaPassType(type: Type, context: OpenApiSchemaContext | undefined): Type {
+    const legacy = context && legacyComponentPasses.get(context);
+    return legacy ? (legacyMetadata(type, legacy) as Type) : type;
+}
+
+function baselineComponentKey(type: Type, context: OpenApiSchemaContext): string | undefined {
+    const inferred = inferredComponentPasses.get(context);
+    if (inferred) return typeSignature(schemaPassType(type, inferred.legacy), new Set());
+    if (legacyComponentPasses.has(context)) return typeSignature(type, new Set());
+}
+
+function recordLegacyComponent(context: OpenApiSchemaContext, baseName: string, key: ComponentKey | undefined, name: string): void {
+    const pass = legacyComponentPasses.get(context);
+    if (!pass || key === undefined) return;
+    const names = pass.names.get(baseName) ?? new Map<ComponentKey, string>();
+    names.set(key, name);
+    pass.names.set(baseName, names);
+}
+
+function legacyComponentName(context: OpenApiSchemaContext, baseName: string, key: ComponentKey): string | undefined {
+    const pass = inferredComponentPasses.get(context);
+    return pass && legacyComponentPasses.get(pass.legacy)?.names.get(baseName)?.get(key);
+}
+
+function matchingComponentGroup(context: OpenApiSchemaContext, name: string, legacyName: string | undefined): boolean {
+    const pass = inferredComponentPasses.get(context);
+    return !pass || pass.groups.get(name)?.legacyName === legacyName;
+}
+
+function componentReference(name: string, context: OpenApiSchemaContext): OpenApiReferenceObject {
+    const reference = { $ref: `#/components/schemas/${name}` };
+    inferredComponentPasses.get(context)?.references.add(reference);
+    return reference;
+}
+
+function finalizeComponentNames(context: OpenApiSchemaContext, pass: InferredComponentPass): void {
+    const names = new Map<string, string>();
+    const reserved = new Set(Object.keys(pass.legacy.schemas));
+    const variants = new Map<string, string[]>();
+    for (const name of Object.keys(context.schemas)) {
+        const legacyName = pass.groups.get(name)?.legacyName;
+        if (!legacyName) continue;
+        const members = variants.get(legacyName) ?? [];
+        members.push(name);
+        variants.set(legacyName, members);
+    }
+
+    const schemas: Record<string, OpenApiSchemaObject> = {};
+    // Keep the unchanged variant on its legacy name when a group splits.
+    for (const [legacyName, baseline] of Object.entries(pass.legacy.schemas)) {
+        const members = variants.get(legacyName);
+        if (!members?.length) continue;
+        let primary = members[0]!;
+        if (members.length > 1) {
+            const signature = schemaEquivalenceSignature(baseline, pass.legacy);
+            primary = members.find(name => schemaEquivalenceSignature(context.schemas[name]!, context) === signature) ?? primary;
+        }
+        names.set(primary, legacyName);
+        schemas[legacyName] = context.schemas[primary]!;
+    }
+
+    for (const [name, schema] of Object.entries(context.schemas)) {
+        if (names.has(name)) continue;
+        const baseName = pass.groups.get(name)?.baseName ?? name;
+        let next = baseName;
+        let suffix = 2;
+        while (reserved.has(next)) next = `${baseName}_${suffix++}`;
+        reserved.add(next);
+        names.set(name, next);
+        schemas[next] = schema;
+    }
+    const renameReference = (ref: string): string => {
+        const name = componentNameFromRef(ref);
+        return name && names.has(name) ? `#/components/schemas/${names.get(name)}` : ref;
+    };
+    for (const reference of pass.references) reference.$ref = renameReference(reference.$ref);
+    for (const discriminator of pass.discriminators) {
+        for (const [tag, ref] of Object.entries(discriminator.mapping ?? {})) discriminator.mapping![tag] = renameReference(ref);
+    }
+    context.schemas = schemas;
+}
+
 export interface OpenApiTypeProperty {
     name: string;
     type: Type;
@@ -98,13 +260,15 @@ export function typeToOpenApiSchema(
     type: Type,
     context: OpenApiSchemaContext = createOpenApiSchemaContext()
 ): OpenApiSchemaObject | OpenApiReferenceObject {
+    type = schemaPassType(type, context);
     normalizeTypeMetadata(type);
     const schema = typeToOpenApiSchemaInternal(type, context);
     if (shouldApplyValidationAnnotations(type)) applyValidationAnnotations(type, schema);
     return schema;
 }
 
-export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
+export function listOpenApiTypeProperties(type: Type, context?: OpenApiSchemaContext): OpenApiTypeProperty[] {
+    type = schemaPassType(type, context);
     normalizeTypeMetadata(type);
     const unwrapped = unwrapOpenApiType(type);
     if (isMarkerType(unwrapped)) return [];
@@ -123,15 +287,18 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
         return reflection
             .getProperties()
             .filter(property => property.isPublic())
-            .map(property => ({
-                name: property.getNameAsString(),
-                type: property.getType(),
-                required: !property.isOptional(),
-                description: property.getDescription() || undefined,
-                deprecated: property.getDeprecated(),
-                sunset: property.getSunset(),
-                unlisted: property.isUnlisted() || undefined
-            }));
+            .map(property => {
+                const propertyType = schemaPassType(property.getType(), context);
+                return {
+                    name: property.getNameAsString(),
+                    type: propertyType,
+                    required: !property.isOptional(allowsUndefined(propertyType)),
+                    description: property.getDescription() || undefined,
+                    deprecated: property.getDeprecated(),
+                    sunset: property.getSunset(),
+                    unlisted: property.isUnlisted() || undefined
+                };
+            });
     }
 
     if (unwrapped.kind === ReflectionKind.objectLiteral) {
@@ -156,11 +323,11 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
 export function unwrapOpenApiType(type: Type): Type {
     const openApiName = getOpenApiName(type);
     const httpInner = getHttpAliasInnerType(type);
-    if (httpInner) return wrapOpenApiTypeName(unwrapOpenApiType(httpInner), openApiName);
-    if (type.kind === ReflectionKind.promise) return wrapOpenApiTypeName(unwrapOpenApiType(type.type), openApiName);
+    if (httpInner) return wrapOpenApiType(unwrapOpenApiType(httpInner), type, openApiName);
+    if (type.kind === ReflectionKind.promise) return wrapOpenApiType(unwrapOpenApiType(type.type), type, openApiName);
     if (type.kind === ReflectionKind.intersection) {
         const hasOpenApiWrapper = type.types.some(item => isHttpMarkerType(item) || isOpenApiNameMarkerType(item));
-        if (!hasOpenApiWrapper) return wrapOpenApiTypeName(type, openApiName);
+        if (!hasOpenApiWrapper) return wrapOpenApiType(type, type, openApiName);
         const meaningful = type.types.filter(
             item =>
                 item.kind !== ReflectionKind.never &&
@@ -168,9 +335,9 @@ export function unwrapOpenApiType(type: Type): Type {
                 !isHttpMarkerType(item) &&
                 !isOpenApiNameMarkerType(item)
         );
-        return wrapOpenApiTypeName(unwrapOpenApiType(meaningful[0] ?? type), openApiName);
+        return wrapOpenApiType(meaningful[0] ? unwrapOpenApiType(meaningful[0]) : type, type, openApiName);
     }
-    return wrapOpenApiTypeName(type, openApiName);
+    return wrapOpenApiType(type, type, openApiName);
 }
 
 function getHttpAliasInnerType(type: Type): Type | undefined {
@@ -289,6 +456,10 @@ function typeToOpenApiSchemaInternal(
     const openApiType = unwrapOpenApiType(type);
     const nullable = isNullable(openApiType);
     const unwrapped = unwrapNullable(openApiType);
+    if (!inlineSchemaContexts.has(context) && (isInlineOpenApiType(openApiType) || isInlineOpenApiType(unwrapped))) {
+        context = { ...context };
+        inlineSchemaContexts.add(context);
+    }
     const schema = schemaForNonNullableType(unwrapped, context, preserveNamedAliases);
     if (nullable) return withNullableSchema(schema);
     return schema;
@@ -309,14 +480,15 @@ function schemaForNonNullableType(
 
     if (isUUIDType(type)) return { type: 'string', format: 'uuid' };
 
-    if (preserveNamedAliases) {
+    const inline = inlineSchemaContexts.has(context);
+    if (preserveNamedAliases && !inline) {
         const named = schemaForNamedAlias(type, context);
         if (named) return named;
     }
 
     if (type.kind === ReflectionKind.union) return schemaForUnion(type, context);
 
-    const componentReference = schemaForKnownComponentReference(type, context);
+    const componentReference = inline ? undefined : schemaForKnownComponentReference(type, context);
     if (componentReference) return componentReference;
 
     switch (type.kind) {
@@ -345,11 +517,14 @@ function schemaForNonNullableType(
             return schemaForEnum(type.values);
         case ReflectionKind.array:
             return { type: 'array', items: typeToOpenApiSchema(type.type, context) };
-        case ReflectionKind.tuple:
+        case ReflectionKind.tuple: {
+            const itemSchemas = type.types.map(item => typeToOpenApiSchema(item.type, context));
+            const useAnyOf = inline || type.types.some(item => isInlineOpenApiType(unwrapOpenApiType(item.type)));
             return {
                 type: 'array',
-                items: type.types.length ? { oneOf: type.types.map(item => typeToOpenApiSchema(item.type, context)) } : {}
+                items: itemSchemas.length ? { [useAnyOf ? 'anyOf' : 'oneOf']: itemSchemas } : {}
             };
+        }
         case ReflectionKind.class:
             return schemaForClass(type, context);
         case ReflectionKind.objectLiteral:
@@ -372,7 +547,7 @@ function schemaForClass(type: TypeClass, context: OpenApiSchemaContext): OpenApi
     // The class reference in a type position does not carry the class's JSDoc; read it from the class.
     const classType = resolveOpenApiClassType(type);
     const description = type.description || (classType ? readOpenApiReflectionClass(classType)?.getDescription() : undefined) || undefined;
-    return schemaForComponent(name, listOpenApiTypeProperties(type), context, description);
+    return schemaForComponent(name, listOpenApiTypeProperties(type, context), context, description);
 }
 
 function schemaForFileUpload(type: Type): OpenApiSchemaObject {
@@ -409,10 +584,14 @@ function schemaForObjectLiteral(type: TypeObjectLiteral, context: OpenApiSchemaC
     const component = getObjectLiteralComponentName(type, context);
     const indexType = getObjectLiteralIndexType(type);
     if (!component) return schemaForProperties(listOpenApiTypeProperties(type), context, type.description, indexType);
-    return schemaForComponent(component.name, listOpenApiTypeProperties(type), context, type.description, indexType, {
+    const schema = schemaForComponent(component.name, listOpenApiTypeProperties(type), context, type.description, indexType, {
         baseName: component.baseName,
         owner: type
     });
+    if ('$ref' in schema) {
+        recordLegacyComponent(context, component.baseName, baselineComponentKey(type, context), componentNameFromRef(schema.$ref)!);
+    }
+    return schema;
 }
 
 function isIntrinsicObjectLiteral(type: TypeObjectLiteral): boolean {
@@ -443,10 +622,10 @@ function schemaForComponent(
     indexType?: Type,
     options: { baseName?: string; owner?: object } = {}
 ): OpenApiSchemaObject | OpenApiReferenceObject {
-    if (context.schemas[name]) return { $ref: `#/components/schemas/${name}` };
+    if (context.schemas[name]) return componentReference(name, context);
 
     context.schemas[name] = {};
-    if (context.generating.has(name)) return { $ref: `#/components/schemas/${name}` };
+    if (context.generating.has(name)) return componentReference(name, context);
     context.generating.add(name);
     const schema = schemaForProperties(properties, context, description, indexType);
     context.generating.delete(name);
@@ -458,12 +637,12 @@ function schemaForComponent(
             context.componentTypes.delete(name);
             removeObjectLiteralComponent(options.baseName, name, context);
             if (options.owner) context.componentNames.set(options.owner, existingName);
-            return { $ref: `#/components/schemas/${existingName}` };
+            return componentReference(existingName, context);
         }
     }
 
     context.schemas[name] = schema;
-    return { $ref: `#/components/schemas/${name}` };
+    return componentReference(name, context);
 }
 
 function schemaForProperties(
@@ -513,12 +692,26 @@ function schemaForUnion(type: Type, context: OpenApiSchemaContext): OpenApiSchem
         ]);
     }
 
+    const inline = inlineSchemaContexts.has(context);
+    if (inline && nonNull.every(item => item.kind === ReflectionKind.enum || item.kind === ReflectionKind.literal)) {
+        return schemaForEnum([
+            ...nonNull.flatMap(item => (item.kind === ReflectionKind.enum ? item.values : [item.literal])),
+            ...(nullable ? [null] : [])
+        ]);
+    }
+    if (inline || nonNull.some(item => isInlineOpenApiType(unwrapOpenApiType(item)))) {
+        // The checker can retain overlapping enum and object domains.
+        const branches = nonNull.map(item => typeToOpenApiSchema(item, context));
+        return { anyOf: [...branches, ...(nullable ? [{ type: 'null' }] : [])] };
+    }
+
     const taggedUnion = nullable ? undefined : findTaggedObjectUnion(nonNull);
     const branches = referenceTaggedUnionBranches(type, taggedUnion, nonNull, context);
     const discriminator =
         taggedUnion && branches.every((schema): schema is OpenApiReferenceObject => '$ref' in schema)
             ? discriminatorForTaggedUnion(taggedUnion, branches)
             : undefined;
+    if (discriminator) inferredComponentPasses.get(context)?.discriminators.add(discriminator);
     return {
         oneOf: [...branches, ...(nullable ? [{ type: 'null' } satisfies OpenApiSchemaObject] : [])],
         ...(discriminator ? { discriminator } : {})
@@ -579,9 +772,13 @@ function referenceTaggedUnionBranches(
     return schemas.map((schema, index) => {
         if ('$ref' in schema) return schema;
         const tagName = taggedUnion.valuesByBranch[index]!.map(sanitizeComponentName).join('_');
-        const componentName = reserveComponentName(`${unionName}_${tagName}`, branches[index]!, context);
+        const branch = branches[index]!;
+        const baseName = `${unionName}_${tagName}`;
+        const key = baselineComponentKey(branch, context);
+        const componentName = reserveComponentName(baseName, branch, context, key);
+        recordLegacyComponent(context, baseName, key, componentName);
         context.schemas[componentName] ??= schema;
-        return { $ref: `#/components/schemas/${componentName}` };
+        return componentReference(componentName, context);
     });
 }
 
@@ -621,9 +818,7 @@ function schemaForEnum(values: unknown[]): OpenApiSchemaObject {
 }
 
 function schemaForNamedAlias(type: Type, context: OpenApiSchemaContext): OpenApiSchemaObject | OpenApiReferenceObject | undefined {
-    const typeName = (type as Type & { typeName?: string }).typeName;
-    if (typeName === 'FileUpload') return schemaForFileUpload(type);
-
+    if (type.typeName === 'FileUpload') return schemaForFileUpload(type);
     const componentName = getNamedAliasComponentName(type);
     if (!componentName) return undefined;
     return schemaForNamedAliasComponent(componentName, type, context);
@@ -631,24 +826,30 @@ function schemaForNamedAlias(type: Type, context: OpenApiSchemaContext): OpenApi
 
 function schemaForNamedAliasComponent(baseName: string, type: Type, context: OpenApiSchemaContext): OpenApiReferenceObject {
     const existingName = context.componentNames.get(type);
-    if (existingName) return { $ref: `#/components/schemas/${existingName}` };
+    if (existingName) return componentReference(existingName, context);
 
     const signature = typeSignature(type, new Set());
-    const existing = context.objectLiteralComponents.get(baseName)?.find(item => item.signature === signature);
+    const key = baselineComponentKey(type, context);
+    const legacyName = key === undefined ? undefined : legacyComponentName(context, baseName, key);
+    const existing = context.objectLiteralComponents
+        .get(baseName)
+        ?.find(item => item.signature === signature && matchingComponentGroup(context, item.name, legacyName));
     if (existing) {
+        recordLegacyComponent(context, baseName, key, existing.name);
         context.componentNames.set(type, existing.name);
-        return { $ref: `#/components/schemas/${existing.name}` };
+        return componentReference(existing.name, context);
     }
 
-    const name = reserveComponentName(baseName, type, context);
+    const name = reserveComponentName(baseName, type, context, key);
+    recordLegacyComponent(context, baseName, key, name);
     context.componentNames.set(type, name);
     const components = context.objectLiteralComponents.get(baseName) ?? [];
     components.push({ name, signature });
     context.objectLiteralComponents.set(baseName, components);
 
-    if (context.schemas[name]) return { $ref: `#/components/schemas/${name}` };
+    if (context.schemas[name]) return componentReference(name, context);
     context.schemas[name] = {};
-    if (context.generating.has(name)) return { $ref: `#/components/schemas/${name}` };
+    if (context.generating.has(name)) return componentReference(name, context);
 
     context.generating.add(name);
     const schema = schemaForNonNullableType(type, context, false);
@@ -657,11 +858,11 @@ function schemaForNamedAliasComponent(baseName: string, type: Type, context: Ope
     context.schemas[name] = component;
     context.generating.delete(name);
 
-    return { $ref: `#/components/schemas/${name}` };
+    return componentReference(name, context);
 }
 
 function getNamedAliasComponentName(type: Type): string | undefined {
-    if (!isNamedAliasComponentType(type)) return undefined;
+    if (isInlineOpenApiType(type) || !isNamedAliasComponentType(type)) return undefined;
 
     const rawName = getWrappedOpenApiName(type) ?? (type as Type & { typeName?: string }).typeName;
     if (rawName && isIntrinsicTypeName(rawName)) return undefined;
@@ -703,7 +904,7 @@ function schemaForKnownComponentReference(type: Type, context: OpenApiSchemaCont
     const typeName = (type as Type & { typeName?: string }).typeName;
     if (!typeName) return undefined;
     const name = sanitizeComponentName(typeName);
-    if (context.generating.has(name) || context.schemas[name]) return { $ref: `#/components/schemas/${name}` };
+    if (context.generating.has(name) || context.schemas[name]) return componentReference(name, context);
 }
 
 function collectObjectLiteralProperties(type: TypeObjectLiteral, seen = new Set<Type>()): Array<TypePropertySignature | TypeProperty> {
@@ -825,7 +1026,7 @@ function flattenUnionTypes(type: Type): Type[] {
 function flattenNestedUnionType(type: Type): Type[] {
     // Anonymous nested unions can be flattened, but named aliases must remain
     // visible so their branches are emitted behind a component reference.
-    if (type.kind !== ReflectionKind.union || getNamedAliasComponentName(type)) return [type];
+    if (type.kind !== ReflectionKind.union || isInlineOpenApiType(type) || getNamedAliasComponentName(type)) return [type];
     return type.types.flatMap(flattenNestedUnionType);
 }
 
@@ -841,6 +1042,7 @@ function getClassComponentName(type: TypeClass, context: OpenApiSchemaContext): 
     }
 
     const name = reserveComponentName(baseName, classType, context);
+    recordLegacyComponent(context, baseName, classType, name);
     if (!explicitName) context.componentNames.set(classType, name);
     return name;
 }
@@ -862,13 +1064,18 @@ function getObjectLiteralComponentName(type: TypeObjectLiteral, context: OpenApi
     }
 
     const signature = objectLiteralComponentSignature(type);
-    const existing = context.objectLiteralComponents.get(baseName)?.find(item => item.signature === signature);
+    const key = baselineComponentKey(type, context);
+    const legacyName = key === undefined ? undefined : legacyComponentName(context, baseName, key);
+    const existing = context.objectLiteralComponents
+        .get(baseName)
+        ?.find(item => item.signature === signature && matchingComponentGroup(context, item.name, legacyName));
     if (existing) {
         if (!explicitName) context.componentNames.set(type, existing.name);
         return { name: existing.name, baseName };
     }
 
-    const name = reserveComponentName(baseName, type, context);
+    const name = reserveComponentName(baseName, type, context, key);
+    recordLegacyComponent(context, baseName, key, name);
     if (!explicitName) context.componentNames.set(type, name);
     const components = context.objectLiteralComponents.get(baseName) ?? [];
     components.push({ name, signature });
@@ -894,13 +1101,19 @@ function getIntersectionComponentName(type: Extract<Type, { kind: ReflectionKind
     }
 
     const signature = typeSignature(type, new Set());
-    const existing = context.objectLiteralComponents.get(baseName)?.find(item => item.signature === signature);
+    const key = baselineComponentKey(type, context);
+    const legacyName = key === undefined ? undefined : legacyComponentName(context, baseName, key);
+    const existing = context.objectLiteralComponents
+        .get(baseName)
+        ?.find(item => item.signature === signature && matchingComponentGroup(context, item.name, legacyName));
     if (existing) {
+        recordLegacyComponent(context, baseName, key, existing.name);
         if (!explicitName) context.componentNames.set(type, existing.name);
         return existing.name;
     }
 
-    const name = reserveComponentName(baseName, type, context);
+    const name = reserveComponentName(baseName, type, context, key);
+    recordLegacyComponent(context, baseName, key, name);
     if (!explicitName) context.componentNames.set(type, name);
     const components = context.objectLiteralComponents.get(baseName) ?? [];
     components.push({ name, signature });
@@ -1103,12 +1316,14 @@ function findEquivalentObjectLiteralComponent(
     context: OpenApiSchemaContext
 ): string | undefined {
     const signature = schemaEquivalenceSignature(schema, context);
+    const legacyName = inferredComponentPasses.get(context)?.groups.get(generatedName)?.legacyName;
     return context.objectLiteralComponents
         .get(baseName)
         ?.map(component => component.name)
         .find(
             name =>
                 name !== generatedName &&
+                matchingComponentGroup(context, name, legacyName) &&
                 context.schemas[name] &&
                 !context.generating.has(name) &&
                 schemaEquivalenceSignature(context.schemas[name]!, context) === signature
@@ -1166,13 +1381,14 @@ function schemaReferencesComponent(schema: OpenApiSchemaObject | OpenApiReferenc
     });
 }
 
-function reserveComponentName(baseName: string, componentOwner: object, context: OpenApiSchemaContext): string {
+function reserveComponentName(baseName: string, componentOwner: object, context: OpenApiSchemaContext, key: ComponentKey = componentOwner): string {
     let name = baseName;
     let suffix = 2;
     while (true) {
         const owner = context.componentTypes.get(name);
         if (!owner || owner === componentOwner) {
             context.componentTypes.set(name, componentOwner);
+            inferredComponentPasses.get(context)?.groups.set(name, { baseName, legacyName: legacyComponentName(context, baseName, key) });
             return name;
         }
         name = `${baseName}_${suffix++}`;
@@ -1192,12 +1408,15 @@ function getWrappedOpenApiName(type: Type): string | undefined {
     return (type as Type & { openApiName?: string }).openApiName ?? getOpenApiName(type);
 }
 
-function wrapOpenApiTypeName(type: Type, openApiName: string | undefined): Type {
+function wrapOpenApiType(type: Type, source: Type, openApiName: string | undefined): Type {
+    if (isInlineOpenApiType(type)) return type;
+    if (isInlineOpenApiType(source)) return { ...type, openApiInline: true } as IndexedProjection;
     if (!openApiName) return type;
     return { ...type, openApiName, typeName: openApiName } as unknown as Type;
 }
 
 function getTypeAnnotation(type: Type, ...names: string[]): Type | undefined {
+    if (isInlineOpenApiType(type) && names.includes('openapi:name')) return undefined;
     for (const name of names) {
         const direct = type.annotations?.[name];
         if (direct) return direct;
@@ -1242,7 +1461,7 @@ function isHttpMarkerType(type: Type): boolean {
 }
 
 function isOpenApiNameMarkerType(type: Type): boolean {
-    return !!typeAnnotation.getType(type, 'openapi:name');
+    return !isInlineOpenApiType(type) && !!typeAnnotation.getType(type, 'openapi:name');
 }
 
 function httpAnnotationName(typeName: string | undefined): string | undefined {

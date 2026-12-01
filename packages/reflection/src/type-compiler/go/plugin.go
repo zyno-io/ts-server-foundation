@@ -10,6 +10,7 @@ import (
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimchecker "github.com/microsoft/typescript-go/shim/checker"
+	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
 
 	"github.com/samchon/ttsc/packages/ttsc/driver"
 )
@@ -22,11 +23,15 @@ type registry struct {
 	// fileOrder lists files in program order. Metadata generation queries the
 	// checker and fills caches as it goes, so it must visit files in this stable
 	// order rather than in Go's randomized map order; see orderedFiles.
-	fileOrder     []*fileInfo
-	byPath        map[string]*fileInfo
-	checker       *shimchecker.Checker
-	typiaCache    map[typiaCacheKey]string
-	typiaFailures map[*shimchecker.Type]bool
+	fileOrder                []*fileInfo
+	byPath                   map[string]*fileInfo
+	checker                  *shimchecker.Checker
+	program                  *shimcompiler.Program
+	indexedAccessResults     map[indexedRenderKey]string
+	indexedAccessByNode      map[*shimast.Node]string
+	indexedNodesByAnnotation map[*shimast.Node]map[indexedNodeKey]*shimast.Node
+	typiaCache               map[typiaCacheKey]string
+	typiaFailures            map[*shimchecker.Type]bool
 	// aliasMetadataInProgress marks aliases whose metadata precomputeAliasMetadata is computing.
 	aliasMetadataInProgress map[string]bool
 	classes                 map[string]*classInfo
@@ -81,10 +86,11 @@ type interfaceInfo struct {
 	source     string
 	doc        jsDocInfo
 
-	textNameEnd   int
-	textBodyStart int
-	textBodyEnd   int
-	recovery      *interfaceDocCandidate
+	textNameEnd        int
+	textBodyStart      int
+	textBodyEnd        int
+	recovery           *interfaceDocCandidate
+	indexedMemberTypes map[string]*shimast.Node
 }
 
 type enumInfo struct {
@@ -124,14 +130,15 @@ type propertyInfo struct {
 }
 
 type utilityProperty struct {
-	name          string
-	typeText      string
-	typeNode      *shimast.Node
-	optional      bool
-	owner         *fileInfo
-	doc           jsDocInfo
-	recovery      *interfaceDocCandidate
-	recoveryIndex int
+	name              string
+	typeText          string
+	typeNode          *shimast.Node
+	indexedAccessNode *shimast.Node
+	optional          bool
+	owner             *fileInfo
+	doc               jsDocInfo
+	recovery          *interfaceDocCandidate
+	recoveryIndex     int
 }
 
 type methodInfo struct {
@@ -177,12 +184,15 @@ type callInfo struct {
 }
 
 type typeContext struct {
-	seen                map[string]bool
-	interfaces          map[string]bool
-	ambiguousInterfaces map[string]bool
-	typeParams          map[string]bool
-	depth               int
-	pos                 int
+	seen                 map[string]bool
+	interfaces           map[string]bool
+	typeParams           map[string]bool
+	propertyLookups      map[propertyLookup]bool
+	indexedAccessNodes   *shimast.Node
+	resolveIndexedAccess bool
+	depth                int
+	pos                  int
+	ambiguousInterfaces  map[string]bool
 }
 
 type hostOptions struct {

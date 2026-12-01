@@ -20,6 +20,7 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 		files:                map[string]*fileInfo{},
 		byPath:               map[string]*fileInfo{},
 		checker:              prog.Checker,
+		program:              prog.TSProgram,
 		typiaCache:           map[typiaCacheKey]string{},
 		typiaFailures:        map[*shimchecker.Type]bool{},
 		classes:              map[string]*classInfo{},
@@ -290,6 +291,12 @@ func collectAstDeclarations(info *fileInfo, reg *registry) {
 				if index := textInterfaceDeclarationNearIndex(info.interfaces[name], node.Pos()); index >= 0 {
 					info.interfaces[name][index] = decl
 				} else {
+					for i := range info.interfaces[name] {
+						text := &info.interfaces[name][i]
+						if text.source == "text" && text.textNameEnd == node.Name().End() && text.textBodyEnd == node.End()-1 {
+							text.indexedMemberTypes = indexedInterfaceMemberTypes(info.file, node)
+						}
+					}
 					if decls := info.interfaces[name]; len(decls) == 1 && decls[0].source == "text" &&
 						node.Parent == info.file.AsNode() {
 						docCandidates = append(docCandidates, node)
@@ -659,6 +666,12 @@ func interfaceOwnProperties(info *fileInfo, decl interfaceInfo) []utilityPropert
 		return withUtilityPropertyOwner(decl.properties, info)
 	}
 	props := propertiesFromBody(decl.body)
+	for i := range props {
+		prop := &props[i]
+		if node := decl.indexedMemberTypes[prop.name]; node != nil && nodeText(info.file, node) == prop.typeText {
+			prop.indexedAccessNode = node
+		}
+	}
 	if decl.recovery != nil && decl.recovery.matchesKeys(props) {
 		for i := range props {
 			props[i].recovery = decl.recovery
@@ -702,6 +715,7 @@ func instantiateInterfaceDecl(decl interfaceInfo, args []string) interfaceInfo {
 	for index := range decl.extends {
 		decl.extends[index] = replace(decl.extends[index])
 	}
+	decl.indexedMemberTypes = nil
 	decl.properties = append([]utilityProperty(nil), decl.properties...)
 	for index := range decl.properties {
 		decl.properties[index].typeText = replace(decl.properties[index].typeText)

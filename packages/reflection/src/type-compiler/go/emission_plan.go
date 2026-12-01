@@ -384,7 +384,7 @@ func aliasMetadataExpression(info *fileInfo, reg *registry) string {
 			continue
 		}
 		if decl, ok := chooseInterface(info, name, 0); ok {
-			if expr := interfaceObjectLiteralExpr(info, reg, name, decl, &typeContext{seen: map[string]bool{}}); fitsAliasMetadata(reg, expr) {
+			if expr := interfaceObjectLiteralExpr(info, reg, name, decl, &typeContext{seen: map[string]bool{}, resolveIndexedAccess: true}); fitsAliasMetadata(reg, expr) {
 				entries = append(entries, quote(name)+": "+expr)
 			}
 			continue
@@ -402,7 +402,7 @@ func aliasMetadataExpression(info *fileInfo, reg *registry) string {
 			continue
 		}
 		if decl, owner, _, ok := resolveExportedInterfaceDecl(info, reg, name, map[string]bool{}); ok {
-			if expr := interfaceObjectLiteralExpr(owner, reg, name, decl, &typeContext{seen: map[string]bool{}}); fitsAliasMetadata(reg, expr) {
+			if expr := interfaceObjectLiteralExpr(owner, reg, name, decl, &typeContext{seen: map[string]bool{}, resolveIndexedAccess: true}); fitsAliasMetadata(reg, expr) {
 				entries = append(entries, quote(name)+": "+expr)
 			}
 		}
