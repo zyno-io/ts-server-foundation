@@ -31,7 +31,13 @@ export interface OpenApiSchemaContext {
 // caller's options. Entering the scope does not reserve any component names.
 const inlineSchemaContexts = new WeakSet<OpenApiSchemaContext>();
 
-function isInlineOpenApiType(type: Type): boolean {
+// The compiler emits these fields on recovered indexed projections.
+type IndexedProjection = Type & {
+    openApiInline?: boolean;
+    openApiLegacyTypeName?: string;
+};
+
+function isInlineOpenApiType(type: IndexedProjection): boolean {
     const inline = type.annotations?.['openapi:inline'];
     return type.openApiInline === true || (inline?.kind === ReflectionKind.literal && inline.literal === true);
 }
@@ -77,9 +83,10 @@ function legacyMetadata(value: unknown, pass: LegacyComponentPass): unknown {
     if (!value || typeof value !== 'object') return value;
     const known = pass.metadata.get(value);
     if (known) return known;
-    if (isReflectedType(value) && value.openApiInline) {
+    const projection = value as IndexedProjection;
+    if (isReflectedType(value) && projection.openApiInline) {
         pass.hasInferredTypes = true;
-        const unknown = { kind: ReflectionKind.unknown, typeName: value.openApiLegacyTypeName };
+        const unknown = { kind: ReflectionKind.unknown, typeName: projection.openApiLegacyTypeName };
         pass.metadata.set(value, unknown);
         return unknown;
     }
@@ -285,7 +292,7 @@ export function listOpenApiTypeProperties(type: Type, context?: OpenApiSchemaCon
                 return {
                     name: property.getNameAsString(),
                     type: propertyType,
-                    required: !property.isOptional(propertyType),
+                    required: !property.isOptional(allowsUndefined(propertyType)),
                     description: property.getDescription() || undefined,
                     deprecated: property.getDeprecated(),
                     sunset: property.getSunset(),
@@ -1374,12 +1381,7 @@ function schemaReferencesComponent(schema: OpenApiSchemaObject | OpenApiReferenc
     });
 }
 
-function reserveComponentName(
-    baseName: string,
-    componentOwner: object,
-    context: OpenApiSchemaContext,
-    key: ComponentKey = componentOwner
-): string {
+function reserveComponentName(baseName: string, componentOwner: object, context: OpenApiSchemaContext, key: ComponentKey = componentOwner): string {
     let name = baseName;
     let suffix = 2;
     while (true) {
@@ -1408,7 +1410,7 @@ function getWrappedOpenApiName(type: Type): string | undefined {
 
 function wrapOpenApiType(type: Type, source: Type, openApiName: string | undefined): Type {
     if (isInlineOpenApiType(type)) return type;
-    if (isInlineOpenApiType(source)) return { ...type, openApiInline: true };
+    if (isInlineOpenApiType(source)) return { ...type, openApiInline: true } as IndexedProjection;
     if (!openApiName) return type;
     return { ...type, openApiName, typeName: openApiName } as unknown as Type;
 }

@@ -237,3 +237,74 @@ export class Holder { tree: Box['value']; repeat: Box['value']; small: Box['smal
 		assertIndexedAccessUnknown(t, reg, "Holder", name, "Box['"+access+"']")
 	}
 }
+
+func TestIndexedAccessOnExportedInterfaceAfterLongComment(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `
+export declare class Account { carrier: 'twilio' | 'telnyx'; scheduledAt: Date | null; }
+`
+	files["service.ts"] = `
+import type { Account } from '@scope/direct';
+/** A long leading comment leaves the historical text declaration selected instead of the AST declaration. */
+export interface AccountResponse {
+    carrier: Account['carrier'];
+    scheduledAt?: Account['scheduledAt'];
+}
+export interface AccountDetailResponse extends AccountResponse {
+    detail: boolean;
+}
+`
+	files["consumer.ts"] = `
+import type { AccountDetailResponse } from './service';
+export class Consumer { response!: AccountDetailResponse; }
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for _, info := range reg.orderedFiles() {
+		if filepath.Base(info.file.FileName()) == "service.ts" {
+			decl, ok := chooseInterface(info, "AccountResponse", 0)
+			if !ok || decl.source != "text" {
+				t.Fatal("fixture must use legacy text declarations")
+			}
+			expr := aliasMetadataExpression(info, reg)
+			assertContainsAll(t, expr, `openApiLegacyTypeName: "Account['carrier']"`, `openApiLegacyTypeName: "Account['scheduledAt']"`)
+			if strings.Count(expr, `openApiLegacyTypeName: "Account['carrier']"`) != 2 {
+				t.Fatalf("expected carrier in the original and inherited exported DTO: %s", expr)
+			}
+		}
+	}
+	expr := classProperty(t, reg, "Consumer", "response")
+	assertContainsAll(t, expr, `openApiLegacyTypeName: "Account['carrier']"`, `openApiLegacyTypeName: "Account['scheduledAt']"`)
+}
+
+func TestIndexedAccessPreservesLegacyMixedSourceUnionConversion(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `
+export enum Tier { One = 1, Two = 2 }
+export declare class Account { when: Date; tier: Tier; }
+`
+	files["consumer.ts"] = `
+import type { Account } from '@scope/direct';
+export type Scheduled = Account['when'];
+export class Consumer {
+    scheduled!: Account['when'] | string;
+    tier!: Account['tier'] | '1';
+    alias!: Scheduled | string;
+    nested!: ({ when: Account['when'] } | { note: string })[];
+    nullable!: Account['when'] | null;
+}
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for name, want := range map[string]string{
+		"scheduled": `{kind: 12, types: [{kind: 2, typeName: "Account['when']"}, {kind: 6}]}`,
+		"tier":      `{kind: 12, types: [{kind: 2, typeName: "Account['tier']"}, {kind: 10, literal: "1"}]}`,
+		"alias":     `{kind: 12, types: [{kind: 6, typeName: "Scheduled"}, {kind: 6}]}`,
+	} {
+		if got := classProperty(t, reg, "Consumer", name); got != want {
+			t.Errorf("%s = %s, want %s", name, got, want)
+		}
+	}
+	nested := classProperty(t, reg, "Consumer", "nested")
+	assertContainsAll(t, nested, `name: "when", type: {kind: 2, typeName: "Account['when']"}`)
+	assertNotContains(t, nested, "openApiInline")
+	assertContainsAll(t, classProperty(t, reg, "Consumer", "nullable"), "openApiInline: true", strings.TrimSuffix(indexedDateExpr, "}"))
+}

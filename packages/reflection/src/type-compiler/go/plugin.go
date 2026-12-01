@@ -84,6 +84,10 @@ type interfaceInfo struct {
 	pos        int
 	source     string
 	doc        jsDocInfo
+
+	textNameEnd        int
+	textBodyEnd        int
+	indexedMemberTypes map[string]*shimast.Node
 }
 
 type enumInfo struct {
@@ -123,12 +127,13 @@ type propertyInfo struct {
 }
 
 type utilityProperty struct {
-	name     string
-	typeText string
-	typeNode *shimast.Node
-	optional bool
-	owner    *fileInfo
-	doc      jsDocInfo
+	name              string
+	typeText          string
+	typeNode          *shimast.Node
+	indexedAccessNode *shimast.Node
+	optional          bool
+	owner             *fileInfo
+	doc               jsDocInfo
 }
 
 type methodInfo struct {

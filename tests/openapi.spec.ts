@@ -46,7 +46,8 @@ import {
     TestingHelpers,
     typeToOpenApiSchema,
     UuidString,
-    validate
+    validate,
+    validatedDeserialize
 } from '../src';
 import { createApp } from '../src/app';
 import type { OpenApiReferenceObject, OpenApiSchemaObject } from '../src/openapi';
@@ -61,6 +62,8 @@ import type {
     OpenApiReexportedRule,
     OpenApiReexportedStep
 } from './openapi-reexported-types-barrel';
+
+type IndexedProjection = Type & { openApiInline?: boolean; openApiLegacyTypeName?: string };
 
 class OpenApiUserDto {
     id!: UuidString;
@@ -2089,6 +2092,43 @@ describe('openapi', () => {
         assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['production'], type: 'string' });
     });
 
+    it('renders a nullable native Date projection inline on an optional property', () => {
+        const context = createOpenApiSchemaContext();
+        const projectedDate = {
+            kind: ReflectionKind.union,
+            openApiInline: true,
+            openApiLegacyTypeName: "Account['scheduledAt']",
+            types: [
+                { kind: ReflectionKind.class, typeName: 'Date', classType: () => globalThis.Date, validateDate: true },
+                { kind: ReflectionKind.null }
+            ]
+        } as unknown as Type;
+        const result: Type = {
+            kind: ReflectionKind.objectLiteral,
+            typeName: 'ProjectedDateResult',
+            types: [
+                {
+                    kind: ReflectionKind.propertySignature,
+                    name: 'scheduledAt',
+                    optional: true,
+                    type: { kind: ReflectionKind.union, types: [projectedDate, { kind: ReflectionKind.undefined }] }
+                }
+            ]
+        };
+        assert.deepStrictEqual(typeToOpenApiSchema(result, context), { $ref: '#/components/schemas/ProjectedDateResult' });
+        assert.deepStrictEqual(context.schemas.ProjectedDateResult, {
+            type: 'object',
+            properties: { scheduledAt: { type: ['string', 'null'], format: 'date-time' } }
+        });
+        assert.deepStrictEqual(Object.keys(context.schemas), ['ProjectedDateResult']);
+        const convert = (value: unknown) => validatedDeserialize(value, undefined, undefined, undefined, projectedDate);
+        assert.deepStrictEqual(convert('2026-11-30T20:00:00Z'), new Date('2026-11-30T20:00:00Z'));
+        assert.equal(convert(null), null);
+        for (const invalid of ['draft', true, 123, new Date(NaN)]) {
+            assert.throws(() => convert(invalid), /valid date/);
+        }
+    });
+
     it('keeps package object projections unknown and avoids a false Owner reference', () => {
         const foreign: Type = { kind: ReflectionKind.unknown, typeName: "Pkg['owner']" };
         const local: Type = {
@@ -2139,7 +2179,7 @@ describe('openapi', () => {
                 { kind: ReflectionKind.literal, literal: 'twilio' },
                 { kind: ReflectionKind.literal, literal: 'telnyx' }
             ]
-        } satisfies Type;
+        } satisfies IndexedProjection;
         const setResult = (cls: typeof OpenApiIndexedFirstController, data: Type) => {
             const metadata = cls as unknown as { __tsfType: { methods: Array<{ name: string; returnType: Type }> } };
             metadata.__tsfType.methods.find(method => method.name === 'list')!.returnType = {
@@ -2163,8 +2203,7 @@ describe('openapi', () => {
             enableHealthcheck: false
         });
         const doc = serializeOpenApiSchema(app);
-        const item = (name: string) =>
-            schemaObject(doc.paths[`/${name}-result`]?.get?.responses['200'].content?.['application/json'].schema).items;
+        const item = (name: string) => schemaObject(doc.paths[`/${name}-result`]?.get?.responses['200'].content?.['application/json'].schema).items;
         assert.deepStrictEqual(item('first'), { $ref: '#/components/schemas/IResult_3' });
         assert.deepStrictEqual(item('second'), { $ref: '#/components/schemas/IResult' });
         assert.deepStrictEqual(item('third'), { $ref: '#/components/schemas/IResult_2' });
@@ -2179,11 +2218,13 @@ describe('openapi', () => {
         const b: Type = { kind: ReflectionKind.enum, typeName: 'B', values: ['same', 'two'] };
         const same: Type = { kind: ReflectionKind.literal, literal: 'same' };
         const context = createOpenApiSchemaContext();
-        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, openApiInline: true, types: [a, b] }, context), {
+        const projectedUnion: IndexedProjection = { kind: ReflectionKind.union, openApiInline: true, types: [a, b] };
+        assert.deepStrictEqual(typeToOpenApiSchema(projectedUnion, context), {
             type: 'string',
             enum: ['same', 'one', 'two']
         });
-        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, types: [{ ...a, openApiInline: true }, same] }, context), {
+        const projectedA: IndexedProjection = { ...a, openApiInline: true };
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, types: [projectedA, same] }, context), {
             anyOf: [
                 { type: 'string', enum: ['same', 'one'] },
                 { type: 'string', enum: ['same'] }
@@ -2197,9 +2238,10 @@ describe('openapi', () => {
 
     it('reserves binary upload schemas for FileUpload metadata', () => {
         const context = createOpenApiSchemaContext();
-        const fileEnum: Type = { kind: ReflectionKind.enum, typeName: 'FileUpload', values: ['yes', 'no'], openApiInline: true };
+        const fileEnum: IndexedProjection = { kind: ReflectionKind.enum, typeName: 'FileUpload', values: ['yes', 'no'], openApiInline: true };
         assert.deepStrictEqual(typeToOpenApiSchema(fileEnum, context), { type: 'string', enum: ['yes', 'no'] });
-        assert.deepStrictEqual(typeToOpenApiSchema({ ...fileEnum, openApiInline: undefined }, context), { type: 'string', format: 'binary' });
+        const legacyFileEnum: IndexedProjection = { ...fileEnum, openApiInline: undefined };
+        assert.deepStrictEqual(typeToOpenApiSchema(legacyFileEnum, context), { type: 'string', format: 'binary' });
         assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.class, typeName: 'FileUpload', classType: FileUpload }, context), {
             type: 'string',
             format: 'binary'

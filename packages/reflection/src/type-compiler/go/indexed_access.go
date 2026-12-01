@@ -10,6 +10,7 @@ import (
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimchecker "github.com/microsoft/typescript-go/shim/checker"
+	shimscanner "github.com/microsoft/typescript-go/shim/scanner"
 	schemametadata "github.com/samchon/typia/packages/typia/native/core/schemas/metadata"
 )
 
@@ -71,6 +72,53 @@ func indexAnnotationNodes(file *shimast.SourceFile, root *shimast.Node) map[inde
 	}
 	walk(root, 0)
 	return index
+}
+
+// Pair the text declaration with its exact AST member for the indexed fallback.
+// The text declaration still controls property selection and encoding.
+func indexedInterfaceMemberTypes(file *shimast.SourceFile, decl *shimast.Node) map[string]*shimast.Node {
+	var types map[string]*shimast.Node
+	for _, member := range decl.Members() {
+		if member.Kind != shimast.KindPropertySignature || member.Type() == nil {
+			continue
+		}
+		name := memberName(file, member)
+		if name == "" {
+			continue
+		}
+		raw := nodeText(file, member.Type())
+		if !strings.Contains(raw, "[") || !sourceTypeContainsIndexedAccessSyntax(raw, map[string]bool{}) {
+			continue
+		}
+		if types == nil {
+			types = make(map[string]*shimast.Node)
+		}
+		if _, duplicate := types[name]; duplicate {
+			types[name] = nil
+		} else {
+			types[name] = member.Type()
+		}
+	}
+	return types
+}
+
+func indexedTextPropertyFallback(info *fileInfo, reg *registry, prop utilityProperty, expr string, ctx *typeContext) string {
+	if prop.indexedAccessNode == nil || !strings.Contains(expr, "{kind: 2, typeName: ") {
+		return expr
+	}
+	// Only compare like-for-like text encodings, even on preferred surfaces.
+	// A checker result must not displace a different legacy encoding.
+	if ctx == nil {
+		ctx = &typeContext{seen: map[string]bool{}}
+	}
+	previous, enabled := ctx.indexedAccessNodes, ctx.resolveIndexedAccess
+	defer func() { ctx.indexedAccessNodes, ctx.resolveIndexedAccess = previous, enabled }()
+	ctx.indexedAccessNodes, ctx.resolveIndexedAccess = nil, false
+	if typeExprCtx(info, reg, prop.typeText, ctx) != expr {
+		return expr
+	}
+	ctx.indexedAccessNodes, ctx.resolveIndexedAccess = prop.indexedAccessNode, true
+	return typeExprCtx(info, reg, prop.typeText, ctx)
 }
 
 func indexedPropertyTextExpr(info *fileInfo, reg *registry, owner *fileInfo, raw, property string, ctx *typeContext) string {
@@ -161,6 +209,65 @@ func nonNullableIndexedAccessExpr(info *fileInfo, reg *registry, owner *fileInfo
 		}
 	}
 	return legacy
+}
+
+// The checker allowlist covers each projection, not the other members of a
+// source union. Preserve legacy union conversion when another concrete member
+// could accept a value that a projection now coerces or reshapes.
+func indexedUnionExpr(types []string) string {
+	concrete, hasProjection := 0, false
+	for _, expr := range types {
+		if expr != "{kind: 4}" && expr != "{kind: 5}" {
+			concrete++
+			hasProjection = hasProjection || strings.Contains(expr, "openApiLegacyTypeName: ")
+		}
+	}
+	if concrete > 1 && hasProjection {
+		for i, expr := range types {
+			if strings.Contains(expr, "openApiLegacyTypeName: ") {
+				types[i] = restoreUnknownIndexedProjections(expr)
+			}
+		}
+	}
+	return "{kind: 12, types: [" + strings.Join(types, ", ") + "]}"
+}
+
+func restoreUnknownIndexedProjections(expr string) string {
+	template, err := parseExpressionTemplate(expr)
+	if err != nil {
+		// Leave malformed expressions to the normal emission diagnostics.
+		return expr
+	}
+	var out strings.Builder
+	source := "(" + expr + ");"
+	offset := 0
+	var visit func(*shimast.Node) bool
+	visit = func(node *shimast.Node) bool {
+		if node.Kind == shimast.KindObjectLiteralExpression {
+			for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
+				propName := prop.Name()
+				if prop.Kind != shimast.KindPropertyAssignment || propName == nil ||
+					propName.Kind != shimast.KindIdentifier || propName.Text() != "openApiLegacyTypeName" {
+					continue
+				}
+				name := prop.AsPropertyAssignment().Initializer
+				if !shimast.IsStringLiteral(name) {
+					continue
+				}
+				start := shimscanner.SkipTrivia(source, node.Pos()) - 1
+				out.WriteString(expr[offset:start])
+				out.WriteString("{kind: 2, typeName: " + quote(name.Text()))
+				// Preserve alias names or docs appended after the projection.
+				offset = prop.End() - 1
+				return false
+			}
+		}
+		node.ForEachChild(visit)
+		return false
+	}
+	visit(template.parsed)
+	out.WriteString(expr[offset:])
+	return out.String()
 }
 
 func checkerIndexedAccessExpr(reg *registry, node, access *shimast.Node) (string, bool) {
@@ -363,7 +470,7 @@ type indexedTypeRenderer struct {
 }
 
 const (
-	indexedDateExpr       = `{kind: 16, typeName: "Date", classType: () => globalThis.Date}`
+	indexedDateExpr       = `{kind: 16, typeName: "Date", classType: () => globalThis.Date, validateDate: true}`
 	maxIndexedRenderNodes = 4096
 	maxIndexedRenderBytes = 256 * 1024
 )
@@ -469,8 +576,6 @@ func (r *indexedTypeRenderer) renderType(typ *shimchecker.Type, sources []*shima
 		return indexedWireShape{"{kind: 7}", indexedPrimitive}
 	case flags&shimchecker.TypeFlagsBoolean != 0:
 		return indexedWireShape{"{kind: 8}", indexedPrimitive}
-	case flags&shimchecker.TypeFlagsBigInt != 0:
-		return indexedWireShape{"{kind: 9}", indexedPrimitive}
 	case typ.IsUnion():
 		return r.union(typ, sources)
 	case typ.IsIntersection():

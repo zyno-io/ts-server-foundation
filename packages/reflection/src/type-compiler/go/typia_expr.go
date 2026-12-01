@@ -173,7 +173,10 @@ func internalTypeExprForNodeCtx(info *fileInfo, reg *registry, raw string, node 
 		}
 		types = append(types, internalTypeExprForNodeCtx(info, reg, childRaw, child, ctx))
 	}
-	return "{kind: " + strconv.Itoa(kind) + ", types: [" + strings.Join(types, ", ") + "]}"
+	if kind == 12 {
+		return indexedUnionExpr(types)
+	}
+	return "{kind: 13, types: [" + strings.Join(types, ", ") + "]}"
 }
 
 // internalWrapperTypeExprForNode renders the wrapper generics that genericTypeExpr handles and whose

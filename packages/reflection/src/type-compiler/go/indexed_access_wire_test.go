@@ -141,7 +141,7 @@ export class Holder {
 		"getter", "onlyGetter", "tuple", "tupleUnion", "ambiguousObjects", "exactNumAndStr",
 		"exactTwoEnums", "exactNumAndBroad", "stringAfterNumber", "dateOrString", "builtinObject",
 		"emptyObject", "anyValue", "unknownValue", "voidValue", "neverValue", "literalMix",
-		"invalidArray", "arrayUnion", "markerDate",
+		"invalidArray", "arrayUnion", "markerDate", "big",
 	} {
 		assertIndexedAccessUnknown(t, reg, "Holder", name, "Pkg['"+name+"']")
 	}
@@ -153,7 +153,6 @@ export class Holder {
 		"brandUnion":     inlineIndexed(`{kind: 12, types: [{kind: 10, literal: "one"}, {kind: 10, literal: "two"}]}`),
 		"date":           inlineIndexedDate(),
 		"numberList":     inlineIndexed(`{kind: 12, types: [{kind: 10, literal: 7}, {kind: 10, literal: 2}]}`),
-		"big":            inlineIndexed(`{kind: 9}`),
 		"undefinedValue": inlineIndexed(`{kind: 4}`),
 		"nullValue":      inlineIndexed(`{kind: 5}`),
 		"enumArray":      inlineIndexed(`{kind: 14, type: {kind: 11, typeName: "Numeric", values: [1, 2]}}`),

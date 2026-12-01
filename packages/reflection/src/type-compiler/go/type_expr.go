@@ -79,7 +79,11 @@ func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) st
 		return "{kind: 2, typeName: " + quote(raw) + "}"
 	}
 	if parts := nonEmptyParts(splitTop(raw, "|")); len(parts) > 1 {
-		return "{kind: 12, types: [" + mapJoin(parts, func(part string) string { return typeExprCtx(info, reg, part, ctx) }) + "]}"
+		types := make([]string, len(parts))
+		for i, part := range parts {
+			types[i] = typeExprCtx(info, reg, part, ctx)
+		}
+		return indexedUnionExpr(types)
 	}
 	if parts := nonEmptyParts(splitTop(raw, "&")); len(parts) > 1 {
 		return "{kind: 13, types: [" + mapJoin(parts, func(part string) string { return typeExprCtx(info, reg, part, ctx) }) + "]}"
@@ -532,6 +536,9 @@ func renderUtilityProperty(info *fileInfo, reg *registry, prop utilityProperty, 
 		owner = prop.owner
 	}
 	t := internalTypeExprForNodeCtx(owner, reg, prop.typeText, prop.typeNode, ctx)
+	if ctx != nil && ctx.resolveIndexedAccess && prop.indexedAccessNode != nil {
+		t = indexedTextPropertyFallback(owner, reg, prop, t, ctx)
+	}
 	if prop.optional {
 		t = "{kind: 12, types: [" + t + ", {kind: 4}]}"
 	}
@@ -555,6 +562,9 @@ func renderPreferredUtilityProperty(info *fileInfo, reg *registry, prop utilityP
 		t = internalTypeExprForNode(owner, reg, prop.typeText, prop.typeNode, pos)
 	} else {
 		t = typeExprForNodePreferred(owner, reg, prop.typeText, prop.typeNode, pos, true)
+	}
+	if prop.indexedAccessNode != nil {
+		t = indexedTextPropertyFallback(owner, reg, prop, t, &typeContext{seen: map[string]bool{}, pos: pos})
 	}
 	if prop.optional {
 		t = "{kind: 12, types: [" + t + ", {kind: 4}]}"
