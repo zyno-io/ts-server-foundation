@@ -319,9 +319,9 @@ func genericTypeExpr(info *fileInfo, reg *registry, raw string, name string, arg
 			// colons; the unsupported-syntax fallback runs after those cases.
 			legacy := typeExprFromResolvedText(owner, reg, out, ctx)
 			if expr, ok := indexedTupleAliasExpr(info, reg, owner, alias, raw, out, legacy, ctx); ok {
-				return withTypeName(expr, name)
+				return reg.withRecoveredTypeName(expr, name)
 			}
-			return withTypeName(legacy, name)
+			return reg.withRecoveredTypeName(legacy, name)
 		}
 		if decl, owner, _, ok := resolveInterfaceDeclRefAt(info, reg, name, ctx.pos); ok {
 			return interfaceObjectLiteralExpr(owner, reg, name, instantiateInterfaceDecl(decl, args), ctx)
@@ -423,7 +423,7 @@ func interfaceObjectLiteralExpr(info *fileInfo, reg *registry, typeName string, 
 		(reg.interfaceDocs.hasUnverifiedImports(info) || reg.interfaceDocs.sharedImportAlias(typeName)) {
 		expr = withoutRecoveredDocs(expr)
 	}
-	return expr
+	return reg.guardRecoveredComponentName(expr, typeName)
 }
 
 func interfaceObjectLiteralExprPreferred(info *fileInfo, reg *registry, typeName string, decl interfaceInfo, ctx *typeContext) string {
@@ -454,7 +454,7 @@ func interfaceObjectLiteralExprPreferred(info *fileInfo, reg *registry, typeName
 	if implements := interfaceImplementsExpr(info, reg, decl, ctx); implements != "" {
 		items = append(items, "implements: ["+implements+"]")
 	}
-	return "{" + strings.Join(items, ", ") + "}"
+	return reg.guardRecoveredComponentName("{"+strings.Join(items, ", ")+"}", typeName)
 }
 
 func mergedTypeParameters(existing map[string]bool, names []string) map[string]bool {
@@ -599,8 +599,11 @@ func renderPreferredUtilityProperty(info *fileInfo, reg *registry, prop utilityP
 }
 
 func renderPropertySignature(prop utilityProperty, typeExpr string) string {
+	if prop.skipRecoveredDocs {
+		typeExpr = withoutRecoveredDocs(typeExpr)
+	}
 	items := append([]string{"kind: 20", "name: " + quote(prop.name), "type: " + typeExpr, "optional: " + boolLit(prop.optional)}, prop.doc.fieldItems()...)
-	if prop.recovery != nil {
+	if prop.recovery != nil && !prop.skipRecoveredDocs {
 		items = append(items, prop.recovery.fieldReference(prop.recoveryIndex)...)
 	}
 	return "{" + strings.Join(items, ", ") + "}"
@@ -1298,9 +1301,10 @@ func importedAliasExpr(reg *registry, ref importRef) string {
 
 func aliasTypeExprCtx(owner *fileInfo, reg *registry, alias aliasInfo, name string, ctx *typeContext) string {
 	if strings.TrimSpace(alias.metadataText) != "" {
-		return withTypeDocs(withTypeName(alias.metadataText, name), alias.doc)
+		return withTypeDocs(reg.withRecoveredTypeName(alias.metadataText, name), alias.doc)
 	}
-	return withTypeDocs(withTypeName(internalTypeExprForNodeCtx(owner, reg, alias.body, alias.typeNode, ctx), name), alias.doc)
+	expr := internalTypeExprForNodeCtx(owner, reg, alias.body, alias.typeNode, ctx)
+	return withTypeDocs(reg.withRecoveredTypeName(expr, name), alias.doc)
 }
 
 func ensureAliasMetadata(owner *fileInfo, reg *registry, name string, alias aliasInfo) aliasInfo {
@@ -1438,4 +1442,8 @@ func withTypeName(expr string, name string) string {
 		return expr
 	}
 	return strings.TrimSuffix(expr, "}") + ", typeName: " + quote(name) + "}"
+}
+
+func (reg *registry) withRecoveredTypeName(expr, name string) string {
+	return withTypeName(reg.guardRecoveredComponentName(expr, name), name)
 }

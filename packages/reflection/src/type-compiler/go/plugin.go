@@ -139,6 +139,7 @@ type utilityProperty struct {
 	doc               jsDocInfo
 	recovery          *interfaceDocCandidate
 	recoveryIndex     int
+	skipRecoveredDocs bool
 }
 
 type methodInfo struct {

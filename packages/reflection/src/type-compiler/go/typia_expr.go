@@ -635,10 +635,10 @@ func typiaSourceNamedExpr(info *fileInfo, reg *registry, expr string, raw string
 	raw = strings.TrimSpace(trimParens(raw))
 	if isIdentifierName(raw) {
 		if _, _, _, ok := resolveAliasRef(info, reg, raw); ok {
-			return withTypeName(expr, raw)
+			return reg.withRecoveredTypeName(expr, raw)
 		}
 		if ref, ok := info.imports[raw]; ok && isFoundationImportRef(ref) {
-			return withTypeName(expr, raw)
+			return reg.withRecoveredTypeName(expr, raw)
 		}
 	}
 	return expr
