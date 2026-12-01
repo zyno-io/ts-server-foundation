@@ -59,10 +59,10 @@ export class Controller {
 	} {
 		assertIndexedAccessUnknown(t, reg, "Holder", name, access)
 	}
-	if got := classProperty(t, reg, "Holder", "fixedTuple"); got != `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 8}}]}` {
+	if got := classProperty(t, reg, "Holder", "fixedTuple"); got != inlineIndexed(`{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 8}}]}`) {
 		t.Errorf("fixed tuple = %s", got)
 	}
-	if got := classProperty(t, reg, "Holder", "directIndex"); got != "{kind: 6}" {
+	if got := classProperty(t, reg, "Holder", "directIndex"); got != inlineIndexed("{kind: 6}") {
 		t.Errorf("numeric index lookup = %s, want string", got)
 	}
 	route := indexedAccessRoute(t, reg, "Controller", "list")
@@ -131,10 +131,10 @@ export class Holder {
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for name, want := range map[string]string{
-		"nested":    indexedCarrier,
-		"pair":      `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 7}}], typeName: "Pair"}`,
-		"duplicate": `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 6}}], typeName: "Pair"}`,
-		"mixed":     `{kind: 15, types: [{type: {kind: 10, literal: "local"}}, {type: {kind: 7}}], typeName: "Pair"}`,
+		"nested":    inlineIndexed(indexedCarrier),
+		"pair":      `{kind: 15, types: [{type: {kind: 6, openApiInline: true}}, {type: {kind: 7, openApiInline: true}}], typeName: "Pair"}`,
+		"duplicate": `{kind: 15, types: [{type: {kind: 6, openApiInline: true}}, {type: {kind: 6, openApiInline: true}}], typeName: "Pair"}`,
+		"mixed":     `{kind: 15, types: [{type: {kind: 10, literal: "local"}}, {type: {kind: 7, openApiInline: true}}], typeName: "Pair"}`,
 	} {
 		if got := classProperty(t, reg, "Holder", name); got != want {
 			t.Errorf("Holder.%s = %s, want %s", name, got, want)
@@ -184,11 +184,11 @@ export class Holder { flag: Pkg['flag']; tier: Pkg['tier']; single: Pkg['single'
 	reg := loadIndexedAccessFixture(t, files)
 	for name, want := range map[string]string{
 		"flag":     `{kind: 12, types: [{kind: 8}, {kind: 4}]}`,
-		"tier":     `{kind: 12, types: [{kind: 11, typeName: "Tier", values: ["silver", "gold"]` + indexedEnumInline + `, {kind: 4}]}`,
-		"single":   `{kind: 12, types: [{kind: 11, typeName: "Single", values: [1]` + indexedEnumInline + `, {kind: 4}]}`,
+		"tier":     `{kind: 12, types: [{kind: 11, typeName: "Tier", values: ["silver", "gold"]}, {kind: 4}]}`,
+		"single":   `{kind: 12, types: [{kind: 11, typeName: "Single", values: [1]}, {kind: 4}]}`,
 		"onlyTrue": `{kind: 12, types: [{kind: 10, literal: true}, {kind: 4}]}`,
 	} {
-		if got := classProperty(t, reg, "Holder", name); got != want {
+		if got := classProperty(t, reg, "Holder", name); got != inlineIndexed(want) {
 			t.Errorf("Holder.%s = %s, want %s", name, got, want)
 		}
 	}

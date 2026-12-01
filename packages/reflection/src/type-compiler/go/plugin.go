@@ -23,13 +23,15 @@ type registry struct {
 	// fileOrder lists files in program order. Metadata generation queries the
 	// checker and fills caches as it goes, so it must visit files in this stable
 	// order rather than in Go's randomized map order; see orderedFiles.
-	fileOrder            []*fileInfo
-	byPath               map[string]*fileInfo
-	checker              *shimchecker.Checker
-	program              *shimcompiler.Program
-	indexedAccessResults map[indexedRenderKey]string
-	typiaCache           map[typiaCacheKey]string
-	typiaFailures        map[*shimchecker.Type]bool
+	fileOrder                []*fileInfo
+	byPath                   map[string]*fileInfo
+	checker                  *shimchecker.Checker
+	program                  *shimcompiler.Program
+	indexedAccessResults     map[indexedRenderKey]string
+	indexedAccessByNode      map[*shimast.Node]string
+	indexedNodesByAnnotation map[*shimast.Node]map[indexedNodeKey]*shimast.Node
+	typiaCache               map[typiaCacheKey]string
+	typiaFailures            map[*shimchecker.Type]bool
 	// aliasMetadataInProgress marks aliases whose metadata precomputeAliasMetadata is computing.
 	aliasMetadataInProgress map[string]bool
 	classes                 map[string]*classInfo

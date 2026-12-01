@@ -168,17 +168,16 @@ export class Controller {
 }
 
 const (
-	indexedCarrier    = `{kind: 12, types: [{kind: 10, literal: "twilio"}, {kind: 10, literal: "telnyx"}]}`
-	indexedTheme      = `{kind: 12, types: [{kind: 10, literal: "dark"}, {kind: 10, literal: "light"}]}`
-	indexedMaybe      = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}, {kind: 5}]}`
-	indexedNonNull    = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}]}`
-	indexedUnion      = `{kind: 12, types: [` + indexedCarrier + `, {kind: 5}]}`
-	indexedEnumInline = `, annotations: {"openapi:inline": {kind: 10, literal: true}}}`
-	indexedTier       = `{kind: 11, typeName: "Tier", values: ["free", "pro"]}`
-	indexedInherited  = `{kind: 12, types: [{kind: 10, literal: "y"}, {kind: 10, literal: "x"}]}`
-	indexedDate       = `{kind: 16, typeName: "Date", classType: () => (typeof Date !== "undefined" ? Date : (typeof exports !== "undefined" ? exports.Date : undefined))}`
-	indexedOwner      = `{kind: 16, typeName: "Owner", classType: () => (typeof Owner !== "undefined" ? Owner : (typeof exports !== "undefined" ? exports.Owner : undefined))}`
-	indexedRegion     = `{kind: 18, typeName: "Region", types: [{kind: 20, name: "code", type: {kind: 6}, optional: false}]}`
+	indexedCarrier   = `{kind: 12, types: [{kind: 10, literal: "twilio"}, {kind: 10, literal: "telnyx"}]}`
+	indexedTheme     = `{kind: 12, types: [{kind: 10, literal: "dark"}, {kind: 10, literal: "light"}]}`
+	indexedMaybe     = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}, {kind: 5}]}`
+	indexedNonNull   = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}]}`
+	indexedUnion     = `{kind: 12, types: [` + indexedCarrier + `, {kind: 5}]}`
+	indexedTier      = `{kind: 11, typeName: "Tier", values: ["free", "pro"]}`
+	indexedInherited = `{kind: 12, types: [{kind: 10, literal: "y"}, {kind: 10, literal: "x"}]}`
+	indexedDate      = `{kind: 16, typeName: "Date", classType: () => (typeof Date !== "undefined" ? Date : (typeof exports !== "undefined" ? exports.Date : undefined))}`
+	indexedOwner     = `{kind: 16, typeName: "Owner", classType: () => (typeof Owner !== "undefined" ? Owner : (typeof exports !== "undefined" ? exports.Owner : undefined))}`
+	indexedRegion    = `{kind: 18, typeName: "Region", types: [{kind: 20, name: "code", type: {kind: 6}, optional: false}]}`
 )
 
 // indexedAccessSurfaces returns, for each text-encoder surface of the fixture, the metadata of each
@@ -247,6 +246,10 @@ func indexedAccessRoute(t *testing.T, reg *registry, className string, methodNam
 	return ""
 }
 
+func inlineIndexed(expr string) string {
+	return strings.TrimSuffix(expr, "}") + ", openApiInline: true}"
+}
+
 func assertIndexedAccessMembers(t *testing.T, surfaces map[string]map[string]string, want map[string]string) {
 	t.Helper()
 	for surface, members := range surfaces {
@@ -271,17 +274,17 @@ func assertIndexedAccessMembers(t *testing.T, surfaces map[string]map[string]str
 // NonNullable, Date, array element and package interface forms.
 func TestIndexedAccessOnUnreadableDeclarationsResolves(t *testing.T) {
 	reg := loadIndexedAccessFixture(t, indexedAccessFixtureFiles())
-	assertIndexedAccessMembers(t, indexedAccessSurfaces(t, reg), map[string]string{
+	want := map[string]string{
 		"barrelCarrier": indexedCarrier,
 		"directCarrier": indexedCarrier,
 		"pkgCarrier":    indexedCarrier,
 		"pkgCount":      `{kind: 7}`,
 		"pkgFlag":       `{kind: 8}`,
-		"pkgTier":       strings.TrimSuffix(indexedTier, "}") + indexedEnumInline,
+		"pkgTier":       indexedTier,
 		"pkgOwner":      `{kind: 18, typeName: "Owner", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}]}`,
 		"pkgNote":       `{kind: 12, types: [{kind: 6}, {kind: 4}]}`,
 		"pkgTheme":      indexedTheme,
-		"pkgUnion":      indexedUnion,
+		"pkgUnion":      `{kind: 12, types: [` + inlineIndexed(indexedCarrier) + `, {kind: 5}]}`,
 		"pkgMaybe":      indexedMaybe,
 		"pkgNonNull":    indexedNonNull,
 		"pkgDate":       indexedDatePlaceholderName + "()",
@@ -294,7 +297,15 @@ func TestIndexedAccessOnUnreadableDeclarationsResolves(t *testing.T) {
 		"pkgInherited":   indexedInherited,
 		"pkgUpdatedAt":   indexedDatePlaceholderName + "()",
 		"localInherited": indexedInherited,
-	})
+	}
+	for name, expr := range want {
+		switch name {
+		case "pkgDate", "pkgUpdatedAt", "pkgUnion":
+		default:
+			want[name] = inlineIndexed(expr)
+		}
+	}
+	assertIndexedAccessMembers(t, indexedAccessSurfaces(t, reg), want)
 	for surface, members := range indexedAccessSurfaces(t, reg) {
 		got := members["pkgMethod"]
 		if !strings.Contains(got, `"tsf:hasDefault"`) || strings.Contains(got, "__tsf_runtime_") {
@@ -365,11 +376,11 @@ export class Controller {
 `
 	reg := loadIndexedAccessFixture(t, files)
 	got := indexedAccessRoute(t, reg, "Controller", "list")
-	want := `{kind: 22, type: {kind: 14, type: {kind: 18, typeName: "ISummary", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}, {kind: 20, name: "displayName", type: {kind: 6}, optional: false}, {kind: 20, name: "carrier", type: ` + indexedCarrier + `, optional: false}]`
+	want := `{kind: 22, type: {kind: 14, type: {kind: 18, typeName: "ISummary", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}, {kind: 20, name: "displayName", type: {kind: 6}, optional: false}, {kind: 20, name: "carrier", type: ` + inlineIndexed(indexedCarrier) + `, optional: false}]`
 	if !strings.HasPrefix(got, want) {
 		t.Fatalf("route return = %s\nwant it to start with %s", got, want)
 	}
-	want = `{kind: 22, type: {kind: 14, type: ` + indexedCarrier + `}}`
+	want = `{kind: 22, type: {kind: 14, type: ` + inlineIndexed(indexedCarrier) + `}}`
 	if got := indexedAccessRoute(t, reg, "Controller", "carriers"); got != want {
 		t.Fatalf("carriers route return = %s, want %s", got, want)
 	}
@@ -389,7 +400,7 @@ export class Holder {
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for name, want := range map[string]string{
-		"byAlias": indexedCarrier,
+		"byAlias": inlineIndexed(indexedCarrier),
 		"missing": `{kind: 2, typeName: "PkgAccount['missing']"}`,
 	} {
 		if got := classProperty(t, reg, "Holder", name); got != want {

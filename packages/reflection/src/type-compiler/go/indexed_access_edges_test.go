@@ -178,9 +178,9 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 		"utility":          indexedCarrier,
 		"namespace":        indexedCarrier,
 		"unionKey":         `{kind: 12, types: [{kind: 6}, {kind: 7}]}`,
-		"pkgTier":          `{kind: 11, typeName: "Tier", values: ["package", "other"]` + indexedEnumInline,
-		"numericTier":      `{kind: 11, typeName: "NumericTier", values: [1]` + indexedEnumInline,
-		"stringTier":       `{kind: 11, typeName: "StringTier", values: ["1"]` + indexedEnumInline,
+		"pkgTier":          `{kind: 11, typeName: "Tier", values: ["package", "other"]}`,
+		"numericTier":      `{kind: 11, typeName: "NumericTier", values: [1]}`,
+		"stringTier":       `{kind: 11, typeName: "StringTier", values: ["1"]}`,
 		"enumMember":       `{kind: 10, literal: "other"}`,
 		"localTier":        `{kind: 11, typeName: "Tier", values: ["local"]}`,
 		"pathDate":         indexedDatePlaceholderName + "()",
@@ -191,11 +191,16 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 		"nullOnly":         `{kind: 0}`,
 		"partial":          `{kind: 18, types: [{kind: 20, name: "good", type: {kind: 6}, optional: false}, {kind: 20, name: "derived", type: ` + indexedCarrier + `, optional: false}]}`,
 	} {
+		switch prop {
+		case "anonymous", "localTier", "pathDate":
+		default:
+			want = inlineIndexed(want)
+		}
 		if got := classProperty(t, reg, "Holder", prop); got != want {
 			t.Errorf("Holder.%s = %s, want %s", prop, got, want)
 		}
 	}
-	if got := classProperty(t, reg, "Shadow", "v"); got != `{kind: 10, literal: "different"}` {
+	if got := classProperty(t, reg, "Shadow", "v"); got != inlineIndexed(`{kind: 10, literal: "different"}`) {
 		t.Errorf("Shadow.v = %s, want the type of the lexical constraint", got)
 	}
 	if got := classProperty(t, reg, "Unresolved", "v"); got != `{kind: 2, typeName: "DirectAccount[K]"}` {
@@ -262,7 +267,7 @@ export class RecursiveHolder {
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for _, prop := range []string{"length", "localLength"} {
-		if got := classProperty(t, reg, "RecursiveHolder", prop); got != "{kind: 7}" {
+		if got := classProperty(t, reg, "RecursiveHolder", prop); got != inlineIndexed("{kind: 7}") {
 			t.Errorf("%s = %s, want number", prop, got)
 		}
 	}

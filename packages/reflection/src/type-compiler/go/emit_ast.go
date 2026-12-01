@@ -51,7 +51,7 @@ func (registry *astImportRegistry) indexedDate() *shimast.Node {
 	if registry.indexedDateTemplates[slot] == nil {
 		expr := `{kind: 2}`
 		if slot == 1 {
-			expr = `{kind: 16, typeName: "Date", classType: () => globalThis.Date}`
+			expr = `{kind: 16, typeName: "Date", classType: () => globalThis.Date, openApiInline: true}`
 		}
 		template, err := parseExpressionTemplate(expr)
 		if err != nil {
