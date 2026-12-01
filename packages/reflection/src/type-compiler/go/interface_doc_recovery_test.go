@@ -189,3 +189,97 @@ export type Alias = UsedOnlyByAlias;
 		t.Fatal("an unemitted alias should hold no parsed recovery payloads")
 	}
 }
+
+func TestRecoveredInterfaceDocsIgnoreTextOnlyImports(t *testing.T) {
+	for _, fake := range []string{
+		"// import type { InternalContact as ContactResponse } from './private';",
+		`const oldImport = "import type { InternalContact as ContactResponse } from './private';";`,
+		"const oldImport = `import type { InternalContact as ContactResponse } from './private';`;",
+	} {
+		t.Run(fake[:2], func(t *testing.T) {
+			reg := loadAliasFixture(t, map[string]string{
+				"private.ts": longInterfaceComment + "export interface InternalContact {\n/** @unlisted */\nid: string;\n}",
+				"public.ts":  "export interface PublicContact { id: string }",
+				"consumer.ts": "import type { PublicContact as ContactResponse } from './public';\n" + fake +
+					"\nexport class Consumer { result!: ContactResponse; }",
+			})
+			assertNotContains(t, classProperty(t, reg, "Consumer", "result"), recoveredDocStart)
+			assertNotContains(t, classProperty(t, reg, "Consumer", "result"), "unlisted")
+		})
+	}
+}
+
+func TestRecoveredInterfaceDocsAvoidSameNamedNestedClasses(t *testing.T) {
+	reg := loadAliasFixture(t, map[string]string{
+		"private.ts": longInterfaceComment + "interface InternalContact {\n/** @unlisted */\nid: string;\n}\n" +
+			"export class Entry { item!: InternalContact; }\nexport class UniqueEntry { item!: InternalContact; }",
+		"public.ts": "interface PublicContact { id: string }\nexport class Entry { item!: PublicContact; }",
+	})
+	count := 0
+	for _, file := range reg.orderedFiles() {
+		for _, class := range file.classes {
+			if class.name == "Entry" {
+				count++
+				assertNotContains(t, class.properties[0].metadataText, recoveredDocStart)
+				assertNotContains(t, class.properties[0].metadataText, "unlisted")
+			}
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected both Entry declarations, got %d", count)
+	}
+	got := reg.interfaceDocs.render(classProperty(t, reg, "UniqueEntry", "item"), nil)
+	assertContainsAll(t, got, "unlisted: true")
+}
+
+func TestRecoveredInterfaceDocsAvoidAmbiguousRecursiveGenerics(t *testing.T) {
+	reg := loadAliasFixture(t, map[string]string{
+		"fixture.ts": "interface Envelope<T> { data: T }\ninterface PublicEntry { id: string }\n" +
+			longInterfaceComment + "interface AdminEntry {\n/** @unlisted */\nid: string;\nchild?: Envelope<PublicEntry>;\n}\n" +
+			"export class Consumer { result!: Envelope<AdminEntry>; standalone!: AdminEntry; }",
+	})
+	got := classProperty(t, reg, "Consumer", "result")
+	assertContainsAll(t, got, `{kind: 2, typeName: "Envelope"}`)
+	assertNotContains(t, got, recoveredDocStart)
+	assertNotContains(t, got, "unlisted")
+	got = reg.interfaceDocs.render(classProperty(t, reg, "Consumer", "standalone"), nil)
+	assertContainsAll(t, got, "unlisted: true")
+}
+
+func TestRecoveredInterfaceDocsAvoidSharedOpenAPINames(t *testing.T) {
+	internal := longInterfaceComment + "export interface InternalContact {\n/** @unlisted */\nid: string;\n}"
+	reg := loadAliasFixture(t, map[string]string{
+		"private.ts": internal,
+		"public.ts":  "export interface PublicContact { id: string }",
+		"consumer.ts": `
+import type { InternalContact as Response } from './private';
+import type { PublicContact } from './public';
+type ApiName<T extends string> = {};
+export class Consumer {
+	implicit!: Response;
+	explicit!: Response & ApiName<'SharedResult'>;
+	other!: PublicContact & ApiName<'SharedResult'>;
+	unique!: Response & ApiName<'UniqueResult'>;
+}
+`,
+	})
+	for _, field := range []string{"explicit", "other"} {
+		got := classProperty(t, reg, "Consumer", field)
+		assertContainsAll(t, got, `"openapi:name": {kind: 10, literal: "SharedResult"}`)
+		assertNotContains(t, got, recoveredDocStart)
+	}
+	got := reg.interfaceDocs.render(classProperty(t, reg, "Consumer", "unique"), nil)
+	assertContainsAll(t, got, "unlisted: true")
+
+	reg = loadAliasFixture(t, map[string]string{
+		"private.ts":  internal,
+		"public.ts":   "export interface PublicContact { id: string }",
+		"internal.ts": "import type { InternalContact as Response } from './private';\nexport class Internal { item!: Response; }",
+		"external.ts": "import type { PublicContact as Response } from './public';\nexport class External { item!: Response; }",
+	})
+	for _, class := range []string{"Internal", "External"} {
+		got := classProperty(t, reg, class, "item")
+		assertContainsAll(t, got, `typeName: "Response"`)
+		assertNotContains(t, got, recoveredDocStart)
+	}
+}

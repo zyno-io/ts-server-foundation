@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -11,11 +12,16 @@ import (
 )
 
 type interfaceDocRecovery struct {
-	files      []*shimast.SourceFile
-	names      map[string]uint8
-	indexed    bool
-	candidates []*interfaceDocCandidate
-	suppressed map[int]bool
+	files         []*shimast.SourceFile
+	names         map[string]uint8
+	indexed       bool
+	candidates    []*interfaceDocCandidate
+	suppressed    map[int]bool
+	unsafeImports map[*fileInfo]bool
+	classNames    map[string]uint8
+	importAliases map[string]string
+	sharedAliases map[string]bool
+	openAPINames  map[string]uint8
 }
 
 type interfaceDocCandidate struct {
@@ -58,28 +64,132 @@ func (reg *registry) registerInterfaceDocCandidate(file *shimast.SourceFile, tex
 	recovery.candidates = append(recovery.candidates, text.recovery)
 }
 
+// Recovery cannot trust a legacy import that appears only in source text.
+func (r *interfaceDocRecovery) hasUnverifiedImports(info *fileInfo) bool {
+	if r == nil || info.file == nil || len(info.imports) == 0 {
+		return false
+	}
+	if unsafe, ok := r.unsafeImports[info]; ok {
+		return unsafe
+	}
+	verified := make(map[string]bool, len(info.imports))
+	for _, stmt := range info.file.Statements.Nodes {
+		if stmt.Kind != shimast.KindImportDeclaration {
+			continue
+		}
+		decl := stmt.AsImportDeclaration()
+		if decl.ImportClause == nil || decl.ModuleSpecifier == nil || !shimast.IsStringLiteral(decl.ModuleSpecifier) {
+			continue
+		}
+		bindings := decl.ImportClause.AsImportClause().NamedBindings
+		if bindings == nil || bindings.Kind != shimast.KindNamedImports {
+			continue
+		}
+		for _, element := range bindings.AsNamedImports().Elements.Nodes {
+			name := element.Name().Text()
+			imported := name
+			if property := element.AsImportSpecifier().PropertyName; property != nil {
+				imported = property.Text()
+			}
+			if ref, ok := info.imports[name]; ok && ref.exportName == imported && ref.spec == decl.ModuleSpecifier.Text() {
+				verified[name] = true
+			}
+		}
+	}
+	if r.unsafeImports == nil {
+		r.unsafeImports = make(map[*fileInfo]bool)
+	}
+	unsafe := len(verified) != len(info.imports)
+	r.unsafeImports[info] = unsafe
+	return unsafe
+}
+
+func (r *interfaceDocRecovery) sharedClassName(name string) bool {
+	r.indexProgram()
+	return r.classNames[name] > 1
+}
+
+func (r *interfaceDocRecovery) sharedImportAlias(name string) bool {
+	if r == nil {
+		return false
+	}
+	r.indexProgram()
+	return r.sharedAliases[name]
+}
+
+var recoveredOpenAPIName = regexp.MustCompile(`"openapi:name": \{kind: 10, literal: ("(?:\\.|[^"\\])*")\}`)
+
+func (r *interfaceDocRecovery) guardOpenAPIName(expr string) string {
+	if r == nil || !strings.Contains(expr, recoveredDocStart) || !strings.Contains(expr, `"openapi:name"`) {
+		return expr
+	}
+	r.indexProgram()
+	for _, match := range recoveredOpenAPIName.FindAllStringSubmatch(expr, -1) {
+		if r.openAPINames[match[1]] > 1 {
+			return withoutRecoveredDocs(expr)
+		}
+	}
+	return expr
+}
+
 func (r *interfaceDocRecovery) unique(name string) bool {
-	if !r.indexed {
-		// Check all program files, including files excluded from reflection. Only
-		// names with a candidate need a counter, and two occurrences suffice.
-		var visit func(*shimast.Node) bool
-		visit = func(node *shimast.Node) bool {
-			if name := interfaceDocDeclarationName(node); name != nil &&
-				(name.Kind == shimast.KindIdentifier || name.Kind == shimast.KindStringLiteral) {
-				key := name.Text()
-				if count, tracked := r.names[key]; tracked && count < 2 {
-					r.names[key] = count + 1
+	r.indexProgram()
+	return r.names[name] == 1
+}
+
+func (r *interfaceDocRecovery) indexProgram() {
+	if r.indexed {
+		return
+	}
+	// Visit the whole program once, including files excluded from reflection.
+	r.classNames = make(map[string]uint8)
+	r.importAliases = make(map[string]string)
+	r.sharedAliases = make(map[string]bool)
+	r.openAPINames = make(map[string]uint8)
+	var visit func(*shimast.Node) bool
+	visit = func(node *shimast.Node) bool {
+		if name := interfaceDocDeclarationName(node); name != nil &&
+			(name.Kind == shimast.KindIdentifier || name.Kind == shimast.KindStringLiteral) {
+			key := name.Text()
+			if count, tracked := r.names[key]; tracked && count < 2 {
+				r.names[key] = count + 1
+			}
+			switch node.Kind {
+			case shimast.KindClassDeclaration, shimast.KindClassExpression:
+				if r.classNames[key] < 2 {
+					r.classNames[key]++
+				}
+			case shimast.KindImportSpecifier:
+				specifier := node.AsImportSpecifier()
+				original := key
+				if specifier.PropertyName != nil {
+					original = specifier.PropertyName.Text()
+				}
+				if previous, seen := r.importAliases[key]; seen && previous != original {
+					r.sharedAliases[key] = true
+				}
+				r.importAliases[key] = original
+			}
+		}
+		if node.Kind == shimast.KindTypeReference {
+			name := node.AsTypeReferenceNode().TypeName
+			args := node.TypeArguments()
+			if name.Kind == shimast.KindIdentifier && name.Text() == "ApiName" && len(args) == 1 && args[0].Kind == shimast.KindLiteralType {
+				if literal := args[0].AsLiteralTypeNode().Literal; shimast.IsStringLiteral(literal) {
+					key := quote(literal.Text())
+					if r.openAPINames[key] < 2 {
+						r.openAPINames[key]++
+					}
 				}
 			}
-			node.ForEachChild(visit)
-			return false
 		}
-		for _, file := range r.files {
-			visit(file.AsNode())
-		}
-		r.indexed = true
+		node.ForEachChild(visit)
+		return false
 	}
-	return r.names[name] == 1
+	for _, file := range r.files {
+		visit(file.AsNode())
+	}
+	r.indexed = true
 }
 
 func interfaceDocDeclarationName(node *shimast.Node) *shimast.Node {

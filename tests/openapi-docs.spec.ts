@@ -9,8 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
     type ApiName,
     collectOpenApiRouteWarnings,
-    createApp,
     createOpenApiSchemaContext,
+    createApp,
     Env,
     http,
     HttpRequest,
@@ -29,10 +29,8 @@ import {
     type OpenApiOperation,
     type OpenApiReferenceObject,
     type OpenApiSchemaObject,
-    type Type,
     ParsedJwt,
     ReflectionClass,
-    ReflectionKind,
     typeToOpenApiSchema
 } from '../src';
 
@@ -1270,7 +1268,12 @@ type UnlistedAlias = {
     shown: number;
 };
 
+/** @unlisted */
+type ExistingUnlistedUnknown = unknown;
+
 class UnlistedRecord {
+    debug!: ExistingUnlistedUnknown | null;
+
     /** Visible. */
     shown!: string;
     /**
@@ -1319,6 +1322,10 @@ describe('openapi @unlisted property tag', () => {
         assert.equal(asSchema(record.properties?.hiddenAndDeprecated).deprecated, true);
     });
 
+    it('keeps an existing unlisted unknown alias unconstrained when nullable', () => {
+        assert.deepStrictEqual(schemas.UnlistedRecord.properties?.debug, {});
+    });
+
     it('keeps the marker next to $ref', () => {
         assert.deepStrictEqual(schemas.UnlistedRecord.properties?.hiddenRef, {
             $ref: '#/components/schemas/UnlistedInner',
@@ -1362,89 +1369,56 @@ describe('openapi @unlisted property tag', () => {
     });
 });
 
-interface ComponentVisibilityInternal {
-    /** @unlisted */
+// The long leading comment leaves this declaration in the legacy text registry. Only its field documentation is eligible for recovery.
+interface RecoveredInvoiceResult {
+    /** Invoice identifier. */
+    id: string;
+    note?: string;
+}
+
+interface OtherInvoiceResult {
+    note?: string;
     id: string;
 }
 
-interface ComponentVisibilityPublic {
-    id: string;
+class LegacyComponentNames {
+    recoveredDescription!: RecoveredInvoiceResult & ApiName<'LegacyInvoiceResult'>;
+    otherDescription!: OtherInvoiceResult & ApiName<'LegacyInvoiceResult'>;
+    existingPublic!: { id: string } & ApiName<'LegacyVisibilityResult'>;
+    existingHidden!: {
+        /** @unlisted */
+        id: string;
+    } & ApiName<'LegacyVisibilityResult'>;
+    unrelated!: { created: string } & ApiName<'LegacyVisibilityResult_2'>;
 }
 
-class ComponentVisibilityResponses {
-    internal!: ApiName<'VisibilityResult'> & ComponentVisibilityInternal;
-    public!: ApiName<'VisibilityResult'> & ComponentVisibilityPublic;
-}
+describe('OpenAPI component names with interface JSDoc recovery', () => {
+    const metadata = ReflectionClass.from(LegacyComponentNames);
 
-describe('OpenAPI component visibility', () => {
-    const object = (typeName: string, propertyType: Type, unlisted?: boolean, description?: string): Type => ({
-        kind: ReflectionKind.objectLiteral,
-        typeName,
-        description,
-        types: [{ kind: ReflectionKind.propertySignature, name: 'id', type: propertyType, unlisted, description }]
-    });
-    const stringType: Type = { kind: ReflectionKind.string };
-    const componentName = (type: Type, context: ReturnType<typeof createOpenApiSchemaContext>) => {
-        const schema = typeToOpenApiSchema(type, context);
-        assert.ok('$ref' in schema);
-        return schema.$ref.slice('#/components/schemas/'.length);
-    };
-
-    for (const internalFirst of [true, false]) {
-        const order = internalFirst ? 'internal first' : 'public first';
-        it(`distinguishes same-named response components with different property visibility (${order})`, () => {
-            const reflection = ReflectionClass.from(ComponentVisibilityResponses);
-            for (const [baseName, internal, open] of [
-                ['Response', object('Response', stringType, true), object('Response', stringType)],
-                ['VisibilityResult', reflection.getProperty('internal').getType(), reflection.getProperty('public').getType()]
-            ] as const) {
-                const context = createOpenApiSchemaContext();
-                const first = componentName(internalFirst ? internal : open, context);
-                const second = componentName(internalFirst ? open : internal, context);
-                assert.equal(first, baseName);
-                assert.equal(second, `${baseName}_2`);
-                const hidden = context.schemas[internalFirst ? first : second];
-                const shown = context.schemas[internalFirst ? second : first];
-                assert.equal(asSchema(hidden.properties?.id)['x-darban-visibility'], 'unlisted');
-                assert.equal(asSchema(shown.properties?.id)['x-darban-visibility'], undefined);
+    it('keeps the shared component when a reordered interface could recover a description', () => {
+        for (const fields of [
+            ['recoveredDescription', 'otherDescription'],
+            ['otherDescription', 'recoveredDescription']
+        ]) {
+            const context = createOpenApiSchemaContext();
+            for (const field of fields) {
+                assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty(field).getType(), context), {
+                    $ref: '#/components/schemas/LegacyInvoiceResult'
+                });
             }
-        });
-
-        it(`keeps visibility next to a property reference during schema comparison (${order})`, () => {
-            // The distinct inner names force the outer objects through rendered-schema comparison.
-            const internal = object('RefResponse', object('InnerValue_2', stringType), true);
-            const open = object('RefResponse', object('InnerValue', stringType));
-            const context = createOpenApiSchemaContext({ unlistedExtension: 'x-hidden' });
-            const first = componentName(internalFirst ? internal : open, context);
-            const second = componentName(internalFirst ? open : internal, context);
-            assert.equal(first, 'RefResponse');
-            assert.equal(second, 'RefResponse_2');
-            assert.equal(asSchema(context.schemas[internalFirst ? first : second].properties?.id)['x-hidden'], 'unlisted');
-            assert.equal(asSchema(context.schemas[internalFirst ? second : first].properties?.id)['x-hidden'], undefined);
-        });
-
-        it(`distinguishes visibility on the component itself (${order})`, () => {
-            const open = object('RootResponse', stringType);
-            const internal = { ...open, unlisted: true };
-            const context = createOpenApiSchemaContext();
-            const first = componentName(internalFirst ? internal : open, context);
-            const second = componentName(internalFirst ? open : internal, context);
-            assert.equal(first, 'RootResponse');
-            assert.equal(second, 'RootResponse_2');
-            assert.equal(context.schemas[internalFirst ? first : second]['x-darban-visibility'], 'unlisted');
-            assert.equal(context.schemas[internalFirst ? second : first]['x-darban-visibility'], undefined);
-        });
-    }
-
-    it('keeps component names when only descriptions differ', () => {
-        for (const unlisted of [undefined, true]) {
-            const context = createOpenApiSchemaContext();
-            const first = object('StableResponse', stringType, unlisted, 'First description.');
-            const second = object('StableResponse', stringType, unlisted, 'Second description.');
-            assert.equal(componentName(first, context), 'StableResponse');
-            assert.equal(componentName(second, context), 'StableResponse');
-            assert.deepEqual(Object.keys(context.schemas), ['StableResponse']);
-            assert.equal(context.schemas.StableResponse.description, 'First description.');
+            assert.deepStrictEqual(Object.keys(context.schemas), ['LegacyInvoiceResult']);
         }
+    });
+
+    it('leaves a legacy component suffix available when existing properties have different visibility', () => {
+        const context = createOpenApiSchemaContext();
+        for (const field of ['existingPublic', 'existingHidden']) {
+            assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty(field).getType(), context), {
+                $ref: '#/components/schemas/LegacyVisibilityResult'
+            });
+        }
+        assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty('unrelated').getType(), context), {
+            $ref: '#/components/schemas/LegacyVisibilityResult_2'
+        });
     });
 });

@@ -12,7 +12,10 @@ func typeExpr(info *fileInfo, reg *registry, raw string) string {
 	return typeExprCtx(info, reg, raw, &typeContext{seen: map[string]bool{}})
 }
 
-func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) string {
+func typeExprCtx(info *fileInfo, reg *registry, raw string, ctx *typeContext) (expr string) {
+	if reg != nil && reg.interfaceDocs.hasUnverifiedImports(info) {
+		defer func() { expr = withoutRecoveredDocs(expr) }()
+	}
 	raw = strings.TrimSpace(stripTypeComments(raw))
 	raw = trimParens(raw)
 	raw = strings.TrimSpace(strings.TrimPrefix(raw, "readonly "))
@@ -370,6 +373,12 @@ func interfaceObjectLiteralExpr(info *fileInfo, reg *registry, typeName string, 
 	defer func() { ctx.typeParams = previousTypeParams }()
 	key := info.moduleKey + "\x00" + strconv.Itoa(decl.pos)
 	if ctx.interfaces[key] {
+		if reg != nil && reg.interfaceDocs != nil {
+			if ctx.ambiguousInterfaces == nil {
+				ctx.ambiguousInterfaces = make(map[string]bool)
+			}
+			ctx.ambiguousInterfaces[key] = true
+		}
 		return "{kind: 2, typeName: " + quote(typeName) + "}"
 	}
 	ctx.interfaces[key] = true
@@ -395,7 +404,18 @@ func interfaceObjectLiteralExpr(info *fileInfo, reg *registry, typeName string, 
 	if implements := interfaceImplementsExpr(info, reg, decl, ctx); implements != "" {
 		items = append(items, "implements: ["+implements+"]")
 	}
-	return "{" + strings.Join(items, ", ") + "}"
+	expr := "{" + strings.Join(items, ", ") + "}"
+	// The recursive reference carries only a name. A different instantiation
+	// can point back to this component, so use the legacy docs for the shape.
+	if ctx.ambiguousInterfaces[key] {
+		delete(ctx.ambiguousInterfaces, key)
+		expr = withoutRecoveredDocs(expr)
+	}
+	if reg != nil && strings.Contains(expr, recoveredDocStart) &&
+		(reg.interfaceDocs.hasUnverifiedImports(info) || reg.interfaceDocs.sharedImportAlias(typeName)) {
+		expr = withoutRecoveredDocs(expr)
+	}
+	return expr
 }
 
 func interfaceObjectLiteralExprPreferred(info *fileInfo, reg *registry, typeName string, decl interfaceInfo, ctx *typeContext) string {

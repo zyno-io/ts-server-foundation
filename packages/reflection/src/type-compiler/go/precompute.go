@@ -3,6 +3,7 @@ package main
 import (
 	"regexp"
 	"sort"
+	"strings"
 )
 
 func precomputeMetadataExpressions(reg *registry, emitTypeAliases bool) {
@@ -176,6 +177,11 @@ func precomputeClassMetadataExpressions(info *fileInfo, reg *registry, class *cl
 			}
 		}
 		prop.metadataText = typeExprForNode(info, reg, prop.typeText, prop.typeNode, class.pos)
+		// OpenAPI can identify nested classes by name while comparing outer
+		// components. Docs recovered here must not change that shared schema.
+		if reg.interfaceDocs != nil && strings.Contains(prop.metadataText, recoveredDocStart) && reg.interfaceDocs.sharedClassName(class.name) {
+			prop.metadataText = withoutRecoveredDocs(prop.metadataText)
+		}
 	}
 	for i := range class.methods {
 		method := &class.methods[i]

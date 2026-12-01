@@ -20,7 +20,15 @@ func typeExprForNode(info *fileInfo, reg *registry, raw string, node *shimast.No
 	return typeExprForNodePreferred(info, reg, raw, node, pos, false)
 }
 
-func typeExprForNodePreferred(info *fileInfo, reg *registry, raw string, node *shimast.Node, pos int, preferTypia bool) string {
+func typeExprForNodePreferred(info *fileInfo, reg *registry, raw string, node *shimast.Node, pos int, preferTypia bool) (expr string) {
+	if reg != nil && reg.interfaceDocs != nil {
+		defer func() {
+			if strings.Contains(expr, recoveredDocStart) && reg.interfaceDocs.hasUnverifiedImports(info) {
+				expr = withoutRecoveredDocs(expr)
+			}
+			expr = reg.interfaceDocs.guardOpenAPIName(expr)
+		}()
+	}
 	raw = strings.TrimSpace(stripTypeComments(raw))
 	checkerAlgebra := shouldResolveTypeAlgebraWithChecker(reg, raw, node)
 	if preferTypia {
@@ -460,7 +468,12 @@ func preferredNamedInterfaceTypeExpr(info *fileInfo, reg *registry, raw string, 
 	if !interfaceNeedsPreferredSourceMetadata(owner, reg, decl, map[string]bool{}) {
 		return "", false
 	}
-	return interfaceObjectLiteralExprPreferred(owner, reg, raw, decl, &typeContext{seen: map[string]bool{}, pos: pos}), true
+	expr := interfaceObjectLiteralExprPreferred(owner, reg, raw, decl, &typeContext{seen: map[string]bool{}, pos: pos})
+	if strings.Contains(expr, recoveredDocStart) &&
+		(reg.interfaceDocs.hasUnverifiedImports(owner) || reg.interfaceDocs.sharedImportAlias(raw)) {
+		expr = withoutRecoveredDocs(expr)
+	}
+	return expr, true
 }
 
 func interfaceNeedsPreferredSourceMetadata(info *fileInfo, reg *registry, decl interfaceInfo, seen map[string]bool) bool {
