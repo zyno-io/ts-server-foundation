@@ -290,6 +290,7 @@ function typeToOpenApiSchemaInternal(
     const nullable = isNullable(openApiType);
     const unwrapped = unwrapNullable(openApiType);
     const schema = schemaForNonNullableType(unwrapped, context, preserveNamedAliases);
+    if (unwrapped.unlisted && !('$ref' in schema)) applyOpenApiDocFields(schema, { unlisted: true }, context.unlistedExtension);
     if (nullable) return withNullableSchema(schema);
     return schema;
 }
@@ -411,7 +412,8 @@ function schemaForObjectLiteral(type: TypeObjectLiteral, context: OpenApiSchemaC
     if (!component) return schemaForProperties(listOpenApiTypeProperties(type), context, type.description, indexType);
     return schemaForComponent(component.name, listOpenApiTypeProperties(type), context, type.description, indexType, {
         baseName: component.baseName,
-        owner: type
+        owner: type,
+        unlisted: type.unlisted
     });
 }
 
@@ -427,7 +429,7 @@ function schemaForIntersection(
     const properties = listOpenApiTypeProperties(type);
     if (properties.length) {
         const name = getIntersectionComponentName(type, context);
-        if (name) return schemaForComponent(name, properties, context, type.description);
+        if (name) return schemaForComponent(name, properties, context, type.description, undefined, { unlisted: type.unlisted });
         return schemaForProperties(properties, context, type.description);
     }
 
@@ -441,7 +443,7 @@ function schemaForComponent(
     context: OpenApiSchemaContext,
     description?: string,
     indexType?: Type,
-    options: { baseName?: string; owner?: object } = {}
+    options: { baseName?: string; owner?: object; unlisted?: boolean } = {}
 ): OpenApiSchemaObject | OpenApiReferenceObject {
     if (context.schemas[name]) return { $ref: `#/components/schemas/${name}` };
 
@@ -449,6 +451,7 @@ function schemaForComponent(
     if (context.generating.has(name)) return { $ref: `#/components/schemas/${name}` };
     context.generating.add(name);
     const schema = schemaForProperties(properties, context, description, indexType);
+    if (options.unlisted) applyOpenApiDocFields(schema, { unlisted: true }, context.unlistedExtension);
     context.generating.delete(name);
 
     if (options.baseName && name !== options.baseName && !schemaReferencesComponent(schema, name)) {
@@ -654,6 +657,7 @@ function schemaForNamedAliasComponent(baseName: string, type: Type, context: Ope
     const schema = schemaForNonNullableType(type, context, false);
     const component: OpenApiSchemaObject = '$ref' in schema ? { allOf: [schema] } : schema;
     if (type.description && !component.description) component.description = type.description;
+    if (type.unlisted) applyOpenApiDocFields(component, { unlisted: true }, context.unlistedExtension);
     context.schemas[name] = component;
     context.generating.delete(name);
 
@@ -1036,12 +1040,19 @@ function typeSignature(type: Type, seen: Set<Type>): string {
         seen.add(unwrapped);
     }
 
+    return `${unwrapped.unlisted ? 'unlisted:' : ''}${typeShapeSignature(unwrapped, seen)}`;
+}
+
+function typeShapeSignature(unwrapped: Type, seen: Set<Type>): string {
     switch (unwrapped.kind) {
         case ReflectionKind.class:
             return `class:${(unwrapped as Type & { typeName?: string }).typeName ?? resolveOpenApiClassType(unwrapped)?.name ?? unwrapped.classType.name}`;
         case ReflectionKind.objectLiteral:
             return `object:${getObjectLiteralTypeName(unwrapped) ?? ''}{${listOpenApiTypeProperties(unwrapped)
-                .map(property => `${property.name}${property.required ? '' : '?'}:${typeSignature(property.type, new Set(seen))}`)
+                .map(
+                    property =>
+                        `${property.name}${property.required ? '' : '?'}:${property.unlisted ? 'unlisted-property:' : ''}${typeSignature(property.type, new Set(seen))}`
+                )
                 .join(';')}}[${unwrapped.index ? typeSignature(unwrapped.index, new Set(seen)) : ''}]`;
         case ReflectionKind.array:
             return `array:${typeSignature(unwrapped.type, new Set(seen))}`;
@@ -1125,14 +1136,17 @@ function normalizeSchemaForEquivalence(value: unknown, context: OpenApiSchemaCon
 
     if ('$ref' in value && typeof value.$ref === 'string') {
         const refName = componentNameFromRef(value.$ref);
-        if (!refName) return { $ref: value.$ref };
-        const baseName = refName.replace(/_\d+$/, '');
-        if (seenRefs.has(refName)) return { $ref: baseName };
+        const reference: Record<string, unknown> = { $ref: refName ? refName.replace(/_\d+$/, '') : value.$ref };
+        for (const key of [DEFAULT_OPENAPI_UNLISTED_EXTENSION, context.unlistedExtension]) {
+            if (key in value) reference[key] = (value as Record<string, unknown>)[key];
+        }
+        if (!refName || seenRefs.has(refName)) return reference;
         const schema = context.schemas[refName];
-        if (!schema) return { $ref: baseName };
+        if (!schema) return reference;
         const nextSeen = new Set(seenRefs);
         nextSeen.add(refName);
-        return { $ref: baseName, schema: normalizeSchemaForEquivalence(schema, context, nextSeen) };
+        reference.schema = normalizeSchemaForEquivalence(schema, context, nextSeen);
+        return reference;
     }
 
     const record = value as Record<string, unknown>;
