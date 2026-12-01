@@ -233,13 +233,14 @@ func indexedUnionExpr(types []string) string {
 }
 
 func restoreUnknownIndexedProjections(expr string) string {
-	template, err := parseExpressionTemplate(expr)
+	masked := maskRecoveredDocs(expr)
+	template, err := parseExpressionTemplate(masked)
 	if err != nil {
 		// Leave malformed expressions to the normal emission diagnostics.
 		return expr
 	}
 	var out strings.Builder
-	source := "(" + expr + ");"
+	source := "(" + masked + ");"
 	offset := 0
 	var visit func(*shimast.Node) bool
 	visit = func(node *shimast.Node) bool {

@@ -7,7 +7,9 @@ import { describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import {
+    type ApiName,
     collectOpenApiRouteWarnings,
+    createOpenApiSchemaContext,
     createApp,
     Env,
     http,
@@ -28,7 +30,8 @@ import {
     type OpenApiReferenceObject,
     type OpenApiSchemaObject,
     ParsedJwt,
-    ReflectionClass
+    ReflectionClass,
+    typeToOpenApiSchema
 } from '../src';
 
 interface DocWidget {
@@ -1265,7 +1268,12 @@ type UnlistedAlias = {
     shown: number;
 };
 
+/** @unlisted */
+type ExistingUnlistedUnknown = unknown;
+
 class UnlistedRecord {
+    debug!: ExistingUnlistedUnknown | null;
+
     /** Visible. */
     shown!: string;
     /**
@@ -1314,6 +1322,10 @@ describe('openapi @unlisted property tag', () => {
         assert.equal(asSchema(record.properties?.hiddenAndDeprecated).deprecated, true);
     });
 
+    it('keeps an existing unlisted unknown alias unconstrained when nullable', () => {
+        assert.deepStrictEqual(schemas.UnlistedRecord.properties?.debug, {});
+    });
+
     it('keeps the marker next to $ref', () => {
         assert.deepStrictEqual(schemas.UnlistedRecord.properties?.hiddenRef, {
             $ref: '#/components/schemas/UnlistedInner',
@@ -1354,5 +1366,59 @@ describe('openapi @unlisted property tag', () => {
         const reflection = ReflectionClass.from(UnlistedRecord);
         assert.equal(reflection.getProperty('hidden').isUnlisted(), true);
         assert.equal(reflection.getProperty('shown').isUnlisted(), false);
+    });
+});
+
+// The long leading comment leaves this declaration in the legacy text registry. Only its field documentation is eligible for recovery.
+interface RecoveredInvoiceResult {
+    /** Invoice identifier. */
+    id: string;
+    note?: string;
+}
+
+interface OtherInvoiceResult {
+    note?: string;
+    id: string;
+}
+
+class LegacyComponentNames {
+    recoveredDescription!: RecoveredInvoiceResult & ApiName<'LegacyInvoiceResult'>;
+    otherDescription!: OtherInvoiceResult & ApiName<'LegacyInvoiceResult'>;
+    existingPublic!: { id: string } & ApiName<'LegacyVisibilityResult'>;
+    existingHidden!: {
+        /** @unlisted */
+        id: string;
+    } & ApiName<'LegacyVisibilityResult'>;
+    unrelated!: { created: string } & ApiName<'LegacyVisibilityResult_2'>;
+}
+
+describe('OpenAPI component names with interface JSDoc recovery', () => {
+    const metadata = ReflectionClass.from(LegacyComponentNames);
+
+    it('keeps the shared component when a reordered interface could recover a description', () => {
+        for (const fields of [
+            ['recoveredDescription', 'otherDescription'],
+            ['otherDescription', 'recoveredDescription']
+        ]) {
+            const context = createOpenApiSchemaContext();
+            for (const field of fields) {
+                assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty(field).getType(), context), {
+                    $ref: '#/components/schemas/LegacyInvoiceResult'
+                });
+            }
+            assert.deepStrictEqual(Object.keys(context.schemas), ['LegacyInvoiceResult']);
+        }
+    });
+
+    it('leaves a legacy component suffix available when existing properties have different visibility', () => {
+        const context = createOpenApiSchemaContext();
+        for (const field of ['existingPublic', 'existingHidden']) {
+            assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty(field).getType(), context), {
+                $ref: '#/components/schemas/LegacyVisibilityResult'
+            });
+        }
+        assert.deepStrictEqual(typeToOpenApiSchema(metadata.getProperty('unrelated').getType(), context), {
+            $ref: '#/components/schemas/LegacyVisibilityResult_2'
+        });
     });
 });

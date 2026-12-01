@@ -285,7 +285,14 @@ export declare class Account { when: Date; tier: Tier; }
 	files["consumer.ts"] = `
 import type { Account } from '@scope/direct';
 export type Scheduled = Account['when'];
+/** This long leading comment keeps the text declaration selected while its property docs can be recovered. */
+interface DocumentedSchedule {
+    /** When the account is scheduled. */
+    when: Account['when'];
+}
 export class Consumer {
+    documented!: DocumentedSchedule;
+    mixed!: DocumentedSchedule | string;
     scheduled!: Account['when'] | string;
     tier!: Account['tier'] | '1';
     alias!: Scheduled | string;
@@ -306,5 +313,10 @@ export class Consumer {
 	nested := classProperty(t, reg, "Consumer", "nested")
 	assertContainsAll(t, nested, `name: "when", type: {kind: 2, typeName: "Account['when']"}`)
 	assertNotContains(t, nested, "openApiInline")
+	documented := reg.interfaceDocs.render(classProperty(t, reg, "Consumer", "documented"), nil)
+	assertContainsAll(t, documented, "openApiInline: true", `description: "When the account is scheduled."`)
+	mixed := reg.interfaceDocs.render(classProperty(t, reg, "Consumer", "mixed"), nil)
+	assertContainsAll(t, mixed, `name: "when", type: {kind: 2, typeName: "Account['when']"}`, `description: "When the account is scheduled."`)
+	assertNotContains(t, mixed, "openApiInline")
 	assertContainsAll(t, classProperty(t, reg, "Consumer", "nullable"), "openApiInline: true", strings.TrimSuffix(indexedDateExpr, "}"))
 }

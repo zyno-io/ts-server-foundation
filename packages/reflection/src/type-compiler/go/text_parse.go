@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"iter"
 	"regexp"
 	"strconv"
 	"strings"
@@ -223,56 +224,70 @@ func generic(raw string) (string, []string, bool) {
 
 func splitInterfaceFields(body string) []string {
 	body = stripTypeComments(body)
-	body = strings.ReplaceAll(body, "\r\n", "\n")
-	body = strings.ReplaceAll(body, "\r", "\n")
+	body = normalizeTypeNewlines(body)
 	parts := []string{}
-	start, depthAngle, depthBrace, depthParen, depthBracket, quote := 0, 0, 0, 0, 0, rune(0)
-	for i, r := range body {
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch r {
-		case '\'', '"', '`':
-			quote = r
-		case '<':
-			depthAngle++
-		case '>':
-			if depthAngle > 0 {
-				depthAngle--
-			}
-		case '{':
-			depthBrace++
-		case '}':
-			if depthBrace > 0 {
-				depthBrace--
-			}
-		case '(':
-			depthParen++
-		case ')':
-			if depthParen > 0 {
-				depthParen--
-			}
-		case '[':
-			depthBracket++
-		case ']':
-			if depthBracket > 0 {
-				depthBracket--
-			}
-		case ';', ',', '\n':
-			if depthAngle == 0 && depthBrace == 0 && depthParen == 0 && depthBracket == 0 {
-				if r == '\n' && isTypeContinuationNewline(body, start, i) {
-					continue
-				}
-				parts = append(parts, strings.TrimSpace(body[start:i]))
-				start = i + len(string(r))
-			}
-		}
+	for start, end := range interfaceFieldSpans(body) {
+		parts = append(parts, strings.TrimSpace(body[start:end]))
 	}
-	parts = append(parts, strings.TrimSpace(body[start:]))
 	return parts
+}
+
+func normalizeTypeNewlines(body string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
+}
+
+// interfaceFieldSpans applies the legacy splitter to a normalized, comment-stripped body.
+func interfaceFieldSpans(body string) iter.Seq2[int, int] {
+	return func(yield func(int, int) bool) {
+		start, depthAngle, depthBrace, depthParen, depthBracket, quote := 0, 0, 0, 0, 0, rune(0)
+		for i, r := range body {
+			if quote != 0 {
+				if r == quote {
+					quote = 0
+				}
+				continue
+			}
+			switch r {
+			case '\'', '"', '`':
+				quote = r
+			case '<':
+				depthAngle++
+			case '>':
+				if depthAngle > 0 {
+					depthAngle--
+				}
+			case '{':
+				depthBrace++
+			case '}':
+				if depthBrace > 0 {
+					depthBrace--
+				}
+			case '(':
+				depthParen++
+			case ')':
+				if depthParen > 0 {
+					depthParen--
+				}
+			case '[':
+				depthBracket++
+			case ']':
+				if depthBracket > 0 {
+					depthBracket--
+				}
+			case ';', ',', '\n':
+				if depthAngle == 0 && depthBrace == 0 && depthParen == 0 && depthBracket == 0 {
+					if r == '\n' && isTypeContinuationNewline(body, start, i) {
+						continue
+					}
+					if !yield(start, i) {
+						return
+					}
+					start = i + 1
+				}
+			}
+		}
+		yield(start, len(body))
+	}
 }
 
 func isTypeContinuationNewline(body string, start int, newline int) bool {

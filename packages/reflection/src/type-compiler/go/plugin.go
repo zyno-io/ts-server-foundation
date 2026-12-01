@@ -37,6 +37,7 @@ type registry struct {
 	classes                 map[string]*classInfo
 	external                map[string]map[string][]functionInfo
 	externalPackageRoots    map[string]string
+	interfaceDocs           *interfaceDocRecovery
 }
 
 type typiaCacheKey struct {
@@ -86,7 +87,9 @@ type interfaceInfo struct {
 	doc        jsDocInfo
 
 	textNameEnd        int
+	textBodyStart      int
 	textBodyEnd        int
+	recovery           *interfaceDocCandidate
 	indexedMemberTypes map[string]*shimast.Node
 }
 
@@ -134,6 +137,8 @@ type utilityProperty struct {
 	optional          bool
 	owner             *fileInfo
 	doc               jsDocInfo
+	recovery          *interfaceDocCandidate
+	recoveryIndex     int
 }
 
 type methodInfo struct {
@@ -187,6 +192,7 @@ type typeContext struct {
 	resolveIndexedAccess bool
 	depth                int
 	pos                  int
+	ambiguousInterfaces  map[string]bool
 }
 
 type hostOptions struct {
