@@ -21,16 +21,15 @@ type astOptionalModuleLoader struct {
 }
 
 type astImportRegistry struct {
-	ec                   *shimprinter.EmitContext
-	sourceFile           *shimast.SourceFile
-	commonJS             bool
-	assets               map[string]*astImportAsset
-	order                []string
-	loaders              map[string]*astOptionalModuleLoader
-	loaderOrder          []string
-	loaderPrefix         string
-	indexedDateTemplates [2]*shimast.Node
-	metadataSite         *shimast.Node
+	ec           *shimprinter.EmitContext
+	sourceFile   *shimast.SourceFile
+	commonJS     bool
+	assets       map[string]*astImportAsset
+	order        []string
+	loaders      map[string]*astOptionalModuleLoader
+	loaderOrder  []string
+	loaderPrefix string
+	metadataSite *shimast.Node
 }
 
 // Indexed-access metadata can be reused by a different module from the one
@@ -41,25 +40,6 @@ func (registry *astImportRegistry) canBindIndexedDate() bool {
 		site = registry.sourceFile.AsNode()
 	}
 	return site != nil && !hasVisibleGlobalThisBinding(site)
-}
-
-func (registry *astImportRegistry) indexedDate() *shimast.Node {
-	slot := 0
-	if registry.canBindIndexedDate() {
-		slot = 1
-	}
-	if registry.indexedDateTemplates[slot] == nil {
-		expr := `{kind: 2}`
-		if slot == 1 {
-			expr = `{kind: 16, typeName: "Date", classType: () => globalThis.Date, openApiInline: true}`
-		}
-		template, err := parseExpressionTemplate(expr)
-		if err != nil {
-			panic(err)
-		}
-		registry.indexedDateTemplates[slot] = template.parsed
-	}
-	return registry.ec.Factory.DeepCloneNode(registry.indexedDateTemplates[slot])
 }
 
 func hasVisibleGlobalThisBinding(site *shimast.Node) bool {

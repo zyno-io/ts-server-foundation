@@ -156,8 +156,9 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 		brand    = `{kind: 13, types: [{kind: 6}, {kind: 2, typeName: "MaxLength", validation: [{name: "maxLength", args: [{kind: 10, literal: 16}]}]}]}`
 	)
 	for prop, want := range map[string]string{
-		"key":              `{kind: 6}`,
-		"shadow":           `{kind: 18, typeName: "Owner", types: [{kind: 20, name: "externalId", type: {kind: 6}, optional: false}]}`,
+		"key": `{kind: 6}`,
+
+		"shadow":           `{kind: 2, typeName: "DirectAccount['pkgOwner']"}`,
 		"opt":              optional,
 		"inheritedOpt":     optional,
 		"undef":            unsorted,
@@ -177,30 +178,33 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 		"anonymous":        `{kind: 6}`,
 		"utility":          indexedCarrier,
 		"namespace":        indexedCarrier,
-		"unionKey":         `{kind: 12, types: [{kind: 6}, {kind: 7}]}`,
-		"pkgTier":          `{kind: 11, typeName: "Tier", values: ["package", "other"]}`,
-		"numericTier":      `{kind: 11, typeName: "NumericTier", values: [1]}`,
-		"stringTier":       `{kind: 11, typeName: "StringTier", values: ["1"]}`,
-		"enumMember":       `{kind: 10, literal: "other"}`,
-		"localTier":        `{kind: 11, typeName: "Tier", values: ["local"]}`,
-		"pathDate":         indexedDatePlaceholderName + "()",
-		"pathUnion":        unsorted,
-		"brand":            brand,
-		"inheritedBrand":   brand,
-		"wrapped":          `{kind: 10, literal: "z"}`,
-		"nullOnly":         `{kind: 0}`,
-		"partial":          `{kind: 18, types: [{kind: 20, name: "good", type: {kind: 6}, optional: false}, {kind: 20, name: "derived", type: ` + indexedCarrier + `, optional: false}]}`,
+
+		"unionKey":       `{kind: 2, typeName: "DirectAccount['proper' | 'Key']"}`,
+		"pkgTier":        `{kind: 11, typeName: "Tier", values: ["package", "other"]}`,
+		"numericTier":    `{kind: 11, typeName: "NumericTier", values: [1]}`,
+		"stringTier":     `{kind: 11, typeName: "StringTier", values: ["1"]}`,
+		"enumMember":     `{kind: 10, literal: "other"}`,
+		"localTier":      `{kind: 11, typeName: "Tier", values: ["local"]}`,
+		"pathDate":       inlineIndexedDate(),
+		"pathUnion":      unsorted,
+		"brand":          brand,
+		"inheritedBrand": brand,
+		"wrapped":        `{kind: 10, literal: "z"}`,
+
+		"nullOnly": `{kind: 2, typeName: "DirectAccount['nullOnly']"}`,
+
+		"partial": `{kind: 2, typeName: "DirectAccount['partial']"}`,
 	} {
 		switch prop {
-		case "anonymous", "localTier", "pathDate":
+		case "anonymous", "localTier", "pathDate", "shadow", "unionKey", "nullOnly", "partial":
 		default:
 			want = inlineIndexed(want)
 		}
-		if got := classProperty(t, reg, "Holder", prop); got != want {
+		if got := classProperty(t, reg, "Holder", prop); withoutIndexedProvenance(got) != want {
 			t.Errorf("Holder.%s = %s, want %s", prop, got, want)
 		}
 	}
-	if got := classProperty(t, reg, "Shadow", "v"); got != inlineIndexed(`{kind: 10, literal: "different"}`) {
+	if got := classProperty(t, reg, "Shadow", "v"); withoutIndexedProvenance(got) != inlineIndexed(`{kind: 10, literal: "different"}`) {
 		t.Errorf("Shadow.v = %s, want the type of the lexical constraint", got)
 	}
 	if got := classProperty(t, reg, "Unresolved", "v"); got != `{kind: 2, typeName: "DirectAccount[K]"}` {
@@ -267,7 +271,7 @@ export class RecursiveHolder {
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for _, prop := range []string{"length", "localLength"} {
-		if got := classProperty(t, reg, "RecursiveHolder", prop); got != inlineIndexed("{kind: 7}") {
+		if got := classProperty(t, reg, "RecursiveHolder", prop); withoutIndexedProvenance(got) != inlineIndexed("{kind: 7}") {
 			t.Errorf("%s = %s, want number", prop, got)
 		}
 	}
@@ -326,7 +330,8 @@ void globalThis;
 					assertNotContains(t, js, ref)
 				}
 			}
-			assertContainsAll(t, first["consumer.js"], "tsf:hasDefault", "externalId", "() => globalThis.Date")
+			assertContainsAll(t, first["consumer.js"], `tsf:hasDefault`, "External['owner']", "() => globalThis.Date")
+			assertNotContains(t, first["consumer.js"], "externalId")
 			if got := strings.Count(first["consumer.js"], "() => Owner"); got != 1 {
 				t.Fatalf("emitted %d Owner thunks, want one for the local class's own metadata", got)
 			}

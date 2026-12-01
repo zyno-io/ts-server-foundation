@@ -2,12 +2,10 @@ package main
 
 import (
 	"math"
-	"math/big"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
@@ -170,6 +168,10 @@ func checkerIndexedAccessExpr(reg *registry, node, access *shimast.Node) (string
 		return value, value != ""
 	}
 	value := renderCheckedIndexedAccess(reg, node, access)
+	if value != "" {
+		file := shimast.GetSourceFileOfNode(access)
+		value = strings.TrimSuffix(value, "}") + ", openApiInline: true, openApiLegacyTypeName: " + quote(nodeText(file, access)) + "}"
+	}
 	if reg.indexedAccessByNode == nil {
 		reg.indexedAccessByNode = map[*shimast.Node]string{}
 	}
@@ -220,14 +222,11 @@ func renderCheckedIndexedAccess(reg *registry, node, access *shimast.Node) strin
 		seen:    map[*shimchecker.Type]bool{},
 		memo:    map[indexedRenderKey]indexedRenderResult{},
 	}
-	value := renderer.render(typ, sources)
-	if renderer.failed || value == "{kind: 2}" {
+	value := renderer.render(typ, sources).expr
+	if renderer.failed {
 		value = ""
-	} else if value != indexedDatePlaceholderName+"()" {
-		value = strings.TrimSuffix(value, "}") + ", openApiInline: true}"
-		if renderer.needsDate {
-			value = strings.TrimSuffix(value, "}") + ", " + indexedDateGuardName + ": " + indexedDatePlaceholderName + "()}"
-		}
+	} else if renderer.needsDate {
+		value = strings.TrimSuffix(value, "}") + ", " + indexedDateGuardName + ": " + indexedDatePlaceholderName + "()}"
 	}
 	if cacheable {
 		if reg.indexedAccessResults == nil {
@@ -364,6 +363,7 @@ type indexedTypeRenderer struct {
 }
 
 const (
+	indexedDateExpr       = `{kind: 16, typeName: "Date", classType: () => globalThis.Date}`
 	maxIndexedRenderNodes = 4096
 	maxIndexedRenderBytes = 256 * 1024
 )
@@ -373,8 +373,27 @@ type indexedRenderKey struct {
 	source *shimast.Node
 }
 
+type indexedWireKind uint8
+
+const (
+	indexedInvalid indexedWireKind = iota
+	indexedNullish
+	indexedPrimitive
+	indexedStringLiteral
+	indexedNumberLiteral
+	indexedStringEnum
+	indexedNumberEnum
+	indexedNativeDate
+	indexedArray
+)
+
+type indexedWireShape struct {
+	expr string
+	kind indexedWireKind
+}
+
 type indexedRenderResult struct {
-	expr  string
+	shape indexedWireShape
 	nodes int
 }
 
@@ -394,19 +413,20 @@ func (r *indexedTypeRenderer) unsupported() string {
 	return "{kind: 2}"
 }
 
-func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.Node) string {
+func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.Node) indexedWireShape {
 	if r.failed || typ == nil || indexedErrorType(typ) || r.visits >= maxIndexedRenderNodes || len(r.seen) >= 80 || r.seen[typ] {
-		return r.unsupported()
+		r.failed = true
+		return indexedWireShape{}
 	}
 	key, cacheable := indexedKey(typ, sources)
 	if cacheable {
 		if entry, ok := r.memo[key]; ok {
 			r.visits += entry.nodes
-			r.bytes += len(entry.expr)
+			r.bytes += len(entry.shape.expr)
 			if r.visits > maxIndexedRenderNodes || r.bytes > maxIndexedRenderBytes {
-				return r.unsupported()
+				r.failed = true
 			}
-			return entry.expr
+			return entry.shape
 		}
 	}
 	before := r.visits
@@ -414,159 +434,167 @@ func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.N
 	r.visits++
 	r.seen[typ] = true
 	defer delete(r.seen, typ)
-	expr := r.renderType(typ, sources)
-	r.bytes = beforeBytes + len(expr)
-	if r.failed || r.bytes > maxIndexedRenderBytes {
-		return r.unsupported()
+	shape := r.renderType(typ, sources)
+	r.bytes = beforeBytes + len(shape.expr)
+	if shape.kind == indexedInvalid || r.bytes > maxIndexedRenderBytes {
+		r.failed = true
 	}
 	if cacheable {
-		r.memo[key] = indexedRenderResult{expr: expr, nodes: r.visits - before}
+		r.memo[key] = indexedRenderResult{shape: shape, nodes: r.visits - before}
 	}
-	return expr
+	return shape
 }
 
-func (r *indexedTypeRenderer) renderType(typ *shimchecker.Type, sources []*shimast.Node) string {
+func (r *indexedTypeRenderer) renderType(typ *shimchecker.Type, sources []*shimast.Node) indexedWireShape {
 	flags := typ.Flags()
-	switch {
-	case flags&shimchecker.TypeFlagsNever != 0:
-		return "{kind: 0}"
-	case flags&shimchecker.TypeFlagsAny != 0:
-		return "{kind: 1}"
-	case flags&shimchecker.TypeFlagsUnknown != 0:
-		return "{kind: 2}"
-	case flags&shimchecker.TypeFlagsVoid != 0:
-		return "{kind: 3}"
-	case flags&shimchecker.TypeFlagsUndefined != 0:
-		return "{kind: 4}"
-	case flags&shimchecker.TypeFlagsNull != 0:
-		return "{kind: 5}"
-	case flags&shimchecker.TypeFlagsEnumLike != 0:
-		if expr, ok := r.enum(typ, sources); ok {
-			return expr
-		}
-		if symbol := typ.Symbol(); symbol != nil && symbol.Flags&shimast.SymbolFlagsEnum != 0 {
-			return r.unsupported()
+	if flags&shimchecker.TypeFlagsEnumLike != 0 {
+		if shape, found := r.enum(typ, sources); found {
+			return shape
 		}
 	}
 	switch {
-	case flags&shimchecker.TypeFlagsBigIntLiteral != 0:
-		return r.unsupported()
-	case flags&shimchecker.TypeFlagsLiteral != 0:
-		if value := typ.AsLiteralType().Value(); value != nil {
-			return "{kind: 10, literal: " + typiaLiteralExpr(value) + "}"
+	case flags&shimchecker.TypeFlagsUndefined != 0:
+		return indexedWireShape{"{kind: 4}", indexedNullish}
+	case flags&shimchecker.TypeFlagsNull != 0:
+		return indexedWireShape{"{kind: 5}", indexedNullish}
+	case flags&shimchecker.TypeFlagsStringLiteral != 0:
+		return indexedWireShape{"{kind: 10, literal: " + typiaLiteralExpr(typ.AsLiteralType().Value()) + "}", indexedStringLiteral}
+	case flags&shimchecker.TypeFlagsNumberLiteral != 0:
+		if expr, ok := indexedFiniteNumber(typ.AsLiteralType().Value()); ok {
+			return indexedWireShape{"{kind: 10, literal: " + expr + "}", indexedNumberLiteral}
 		}
 	case flags&shimchecker.TypeFlagsString != 0:
-		return "{kind: 6}"
+		return indexedWireShape{"{kind: 6}", indexedPrimitive}
 	case flags&shimchecker.TypeFlagsNumber != 0:
-		return "{kind: 7}"
+		return indexedWireShape{"{kind: 7}", indexedPrimitive}
 	case flags&shimchecker.TypeFlagsBoolean != 0:
-		return "{kind: 8}"
+		return indexedWireShape{"{kind: 8}", indexedPrimitive}
 	case flags&shimchecker.TypeFlagsBigInt != 0:
-		return "{kind: 9}"
-	case flags&shimchecker.TypeFlagsNonPrimitive != 0:
-		return "{kind: 17}"
+		return indexedWireShape{"{kind: 9}", indexedPrimitive}
 	case typ.IsUnion():
 		return r.union(typ, sources)
 	case typ.IsIntersection():
 		return r.intersection(typ.Types(), sources)
 	case flags&shimchecker.TypeFlagsObject != 0:
-		return r.object(typ)
+		if symbol := typ.Symbol(); symbol != nil && symbol.Name == "Date" && r.defaultLibrarySymbol(symbol) {
+			r.needsDate = true
+			return indexedWireShape{indexedDateExpr, indexedNativeDate}
+		}
+		if r.checker.IsArrayType(typ) {
+			args := shimchecker.Checker_getTypeArguments(r.checker, typ)
+			if len(args) == 1 {
+				return indexedWireShape{"{kind: 14, type: " + r.render(args[0], r.arrayElementSources(sources)).expr + "}", indexedArray}
+			}
+		}
 	}
-	return r.unsupported()
+	return indexedWireShape{}
 }
 
-func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Node) (string, bool) {
+func (r *indexedTypeRenderer) arrayElementSources(sources []*shimast.Node) []*shimast.Node {
+	for _, source := range sources {
+		node := indexedSourceType(r.checker, source, func(n *shimast.Node) bool {
+			if n.Kind == shimast.KindArrayType {
+				return true
+			}
+			if n.Kind == shimast.KindTypeReference {
+				t := r.checker.GetTypeFromTypeNode(n)
+				return t != nil && r.checker.IsArrayType(t)
+			}
+			return false
+		})
+		if node != nil {
+			if node.Kind == shimast.KindArrayType {
+				return []*shimast.Node{node.AsArrayTypeNode().ElementType}
+			}
+			return node.TypeArguments()
+		}
+	}
+	return nil
+}
+
+func indexedFiniteNumber(value any) (string, bool) {
+	expr := typiaLiteralExpr(value)
+	number, err := strconv.ParseFloat(expr, 64)
+	return expr, err == nil && !math.IsNaN(number) && !math.IsInf(number, 0)
+}
+
+func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Node) (indexedWireShape, bool) {
 	symbol := typ.Symbol()
 	if symbol != nil && symbol.Flags&shimast.SymbolFlagsEnumMember != 0 {
 		// A one-member enum and its member can share the same checker type.
 		// Preserve the enum's name when the source actually names the enum.
-		for _, source := range sources {
-			ref := indexedSourceType(r.checker, source, func(node *shimast.Node) bool {
-				if node.Kind != shimast.KindTypeReference {
-					return false
-				}
-				s := indexedTypeReferenceSymbol(r.checker, node)
-				return s != nil && s.Flags&shimast.SymbolFlagsEnum != 0 && r.checker.GetTypeFromTypeNode(node) == typ
-			})
-			if ref != nil {
-				symbol = indexedTypeReferenceSymbol(r.checker, ref)
-				break
-			}
+		if declaration := r.enumSource(typ, sources); declaration != nil {
+			symbol = declaration
 		}
 	}
 	if symbol == nil || symbol.Flags&shimast.SymbolFlagsEnum == 0 {
-		return "", false
+		return indexedWireShape{}, false
 	}
 	values := []string{}
-	var stringsToNumbers []float64
-	numbers := map[float64]bool{}
+	var domain indexedWireKind
 	for _, decl := range symbol.Declarations {
 		if decl.Kind != shimast.KindEnumDeclaration {
 			continue
 		}
 		for _, member := range decl.Members() {
 			value := r.checker.GetConstantValue(member)
-			if value == nil {
-				return "", false
-			}
+			kind := indexedNumberEnum
 			expr := typiaLiteralExpr(value)
-			if text, ok := value.(string); ok {
-				if number, coercible := indexedEnumStringNumber(text); coercible {
-					stringsToNumbers = append(stringsToNumbers, number)
-				}
-			} else {
-				number, err := strconv.ParseFloat(expr, 64)
-				if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
-					return r.unsupported(), true
-				}
-				numbers[number] = true
+			if _, stringValue := value.(string); stringValue {
+				kind = indexedStringEnum
+			} else if _, ok := indexedFiniteNumber(value); !ok {
+				return indexedWireShape{}, true
+			}
+			if domain != indexedInvalid && domain != kind {
+				return indexedWireShape{}, true
+			}
+			domain = kind
+			r.bytes += len(expr)
+			if r.bytes > maxIndexedRenderBytes || len(values) >= maxIndexedRenderNodes {
+				return indexedWireShape{}, true
 			}
 			values = append(values, expr)
 		}
 	}
-	if len(values) == 0 {
-		return "", false
-	}
-	for _, number := range stringsToNumbers {
-		if numbers[number] {
-			return r.unsupported(), true
-		}
-	}
-	return enumTypeExpr(enumInfo{values: values}, symbol.Name), true
+	return indexedWireShape{enumTypeExpr(enumInfo{values: values}, symbol.Name), domain}, true
 }
 
-// Check the numeric forms accepted by JavaScript's Number conversion. A
-// conservative false positive leaves the projection unknown instead of
-// letting the enum deserializer change a valid string member.
-func indexedEnumStringNumber(raw string) (float64, bool) {
-	text := strings.TrimFunc(raw, func(r rune) bool { return r == '\ufeff' || unicode.IsSpace(r) })
-	if text == "" {
-		return 0, true
-	}
-	if len(text) > 2 && text[0] == '0' {
-		var base int
-		switch text[1] {
-		case 'x', 'X':
-			base = 16
-		case 'o', 'O':
-			base = 8
-		case 'b', 'B':
-			base = 2
+func (r *indexedTypeRenderer) enumSource(typ *shimchecker.Type, sources []*shimast.Node) *shimast.Symbol {
+	seen := map[*shimast.Node]bool{}
+	var find func(*shimast.Node, int) *shimast.Symbol
+	find = func(node *shimast.Node, depth int) *shimast.Symbol {
+		if node == nil || depth >= 80 || seen[node] {
+			return nil
 		}
-		if base != 0 {
-			var integer big.Int
-			if _, ok := integer.SetString(text[2:], base); ok {
-				number, _ := integer.Float64()
-				return number, true
+		seen[node] = true
+		switch node.Kind {
+		case shimast.KindTypeReference:
+			symbol := indexedTypeReferenceSymbol(r.checker, node)
+			if symbol != nil && symbol.Flags&shimast.SymbolFlagsEnum != 0 && r.checker.GetTypeFromTypeNode(node) == typ {
+				return symbol
 			}
-			return 0, false
+			return find(indexedAliasBody(r.checker, node), depth+1)
+		case shimast.KindParenthesizedType, shimast.KindNamedTupleMember, shimast.KindOptionalType:
+			return find(node.Type(), depth+1)
+		case shimast.KindUnionType, shimast.KindIntersectionType:
+			var declaration *shimast.Symbol
+			node.ForEachChild(func(child *shimast.Node) bool {
+				declaration = find(child, depth+1)
+				return declaration != nil
+			})
+			return declaration
+		}
+		return nil
+	}
+	for _, source := range sources {
+		if declaration := find(source, 0); declaration != nil {
+			return declaration
 		}
 	}
-	number, err := strconv.ParseFloat(text, 64)
-	return number, err == nil && !math.IsNaN(number)
+	return nil
 }
 
-func (r *indexedTypeRenderer) union(typ *shimchecker.Type, sources []*shimast.Node) string {
+func (r *indexedTypeRenderer) union(typ *shimchecker.Type, sources []*shimast.Node) indexedWireShape {
 	parts := r.normalizeUnion(typ.Types())
 	if len(sources) > 0 {
 		ranks := map[*shimchecker.Type]int{}
@@ -592,61 +620,86 @@ func (r *indexedTypeRenderer) union(typ *shimchecker.Type, sources []*shimast.No
 	}
 	shared := sharedIndexedIntersections(parts)
 	shared = slices.DeleteFunc(shared, func(part *shimchecker.Type) bool {
-		return part.Flags()&shimchecker.TypeFlagsObject == 0 ||
-			!isIndexedFoundationAlias(part.Alias().Symbol()) && r.checker.GetPropertyOfType(part, "typia.tag") == nil
+		return part.Flags()&shimchecker.TypeFlagsObject == 0
 	})
-	items := []string{}
-	seen := map[string]bool{}
-	for _, part := range parts {
-		var item string
-		if len(shared) == 0 {
-			item = r.render(part, sources)
-		} else {
-			var rest []*shimchecker.Type
-			for _, member := range part.Types() {
-				if !slices.Contains(shared, member) {
-					rest = append(rest, member)
-				}
+	if len(shared) > 0 {
+		parts = slices.Clone(parts)
+		for i, part := range parts {
+			rest := slices.DeleteFunc(slices.Clone(part.Types()), func(member *shimchecker.Type) bool {
+				return slices.Contains(shared, member)
+			})
+			if len(rest) != 1 {
+				return indexedWireShape{}
 			}
-			item = r.intersection(rest, sources)
+			parts[i] = rest[0]
 		}
-		if !seen[item] {
-			seen[item] = true
-			items = append(items, item)
-		}
-		if r.failed {
-			return r.unsupported()
-		}
+		parts = r.normalizeUnion(parts)
 	}
-	expr := indexedCompositeExpr(12, items)
-	if len(shared) == 0 {
-		return expr
-	}
-	members := []string{expr}
-	for _, member := range shared {
-		members = append(members, r.render(member, sources))
-	}
-	return indexedCompositeExpr(13, members)
-}
 
-func (r *indexedTypeRenderer) intersection(parts []*shimchecker.Type, sources []*shimast.Node) string {
-	primitive := slices.ContainsFunc(parts, func(part *shimchecker.Type) bool {
-		return part.Flags()&(shimchecker.TypeFlagsStringLike|shimchecker.TypeFlagsNumberLike|
-			shimchecker.TypeFlagsBooleanLike|shimchecker.TypeFlagsBigIntLike) != 0
-	})
+	var domain indexedWireKind
+	members := 0
 	items := make([]string, 0, len(parts))
 	for _, part := range parts {
-		object := primitive && part.Flags()&shimchecker.TypeFlagsObject != 0
-		if object && r.phantomBrand(part) {
+		shape := r.render(part, sources)
+		if r.failed || shape.kind == indexedInvalid {
+			return indexedWireShape{}
+		}
+		if shape.kind != indexedNullish {
+			members++
+			if domain != indexedInvalid && (domain != shape.kind ||
+				(domain != indexedStringLiteral && domain != indexedNumberLiteral && (domain != indexedStringEnum || members > 2))) {
+				return indexedWireShape{}
+			}
+			domain = shape.kind
+		}
+		items = append(items, shape.expr)
+	}
+	result := indexedCompositeExpr(12, items)
+	if len(shared) > 0 {
+		return r.withMarkers(indexedWireShape{result, domain}, shared)
+	}
+	if domain == indexedInvalid {
+		domain = indexedNullish
+	}
+	return indexedWireShape{result, domain}
+}
+
+func (r *indexedTypeRenderer) intersection(parts []*shimchecker.Type, sources []*shimast.Node) indexedWireShape {
+	var base indexedWireShape
+	var markers []*shimchecker.Type
+	for _, part := range parts {
+		if part.Flags()&shimchecker.TypeFlagsObject != 0 {
+			if !r.phantomBrand(part) {
+				markers = append(markers, part)
+			}
 			continue
 		}
-		item := r.render(part, sources)
-		if r.failed || object && !strings.HasPrefix(item, "{kind: 2, typeName: ") {
-			return r.unsupported()
+		if base.kind != indexedInvalid {
+			return indexedWireShape{}
 		}
-		items = append(items, item)
+		base = r.render(part, sources)
 	}
-	return indexedCompositeExpr(13, items)
+	return r.withMarkers(base, markers)
+}
+
+func (r *indexedTypeRenderer) withMarkers(base indexedWireShape, markers []*shimchecker.Type) indexedWireShape {
+	switch base.kind {
+	case indexedPrimitive, indexedStringLiteral, indexedNumberLiteral:
+	default:
+		return indexedWireShape{}
+	}
+	items := []string{base.expr}
+	for _, part := range markers {
+		if r.phantomBrand(part) {
+			continue
+		}
+		marker, ok := r.marker(part)
+		if !ok || r.failed {
+			return indexedWireShape{}
+		}
+		items = append(items, marker)
+	}
+	return indexedWireShape{indexedCompositeExpr(13, items), base.kind}
 }
 
 func (r *indexedTypeRenderer) phantomBrand(typ *shimchecker.Type) bool {
@@ -781,85 +834,6 @@ func (r *indexedTypeRenderer) sourceRanks(node *shimast.Node, ranks map[*shimche
 	}
 }
 
-func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
-	symbol := typ.Symbol()
-	if symbol != nil && symbol.Name == "Date" && r.defaultLibrarySymbol(symbol) {
-		r.needsDate = true
-		return indexedDatePlaceholderName + "()"
-	}
-	if typ.IsTupleType() {
-		for _, flags := range typ.TargetTupleType().ElementFlags() {
-			if flags != shimchecker.ElementFlagsRequired {
-				return r.unsupported()
-			}
-		}
-		args := shimchecker.Checker_getTypeArguments(r.checker, typ)
-		items := make([]string, 0, len(args))
-		for _, arg := range args {
-			items = append(items, "{type: "+r.render(arg, nil)+"}")
-			if r.failed {
-				return r.unsupported()
-			}
-		}
-		return "{kind: 15, types: [" + strings.Join(items, ", ") + "]}"
-	}
-	if r.checker.IsArrayType(typ) {
-		args := shimchecker.Checker_getTypeArguments(r.checker, typ)
-		if len(args) == 1 {
-			return "{kind: 14, type: " + r.render(args[0], nil) + "}"
-		}
-	}
-	if r.hasBuiltInBase(typ) {
-		return r.unsupported()
-	}
-	if marker, ok := r.marker(typ); ok {
-		return marker
-	}
-	if r.checker.TypeHasCallOrConstructSignatures(typ) || r.checker.GetPropertyOfType(typ, "toJSON") != nil {
-		return r.unsupported()
-	}
-
-	items := []string{"kind: 18"}
-	if symbol != nil && symbol.Flags&(shimast.SymbolFlagsInterface|shimast.SymbolFlagsClass) != 0 && isIdentifierName(symbol.Name) {
-		items = append(items, "typeName: "+quote(symbol.Name))
-	}
-	for _, index := range r.checker.GetIndexInfosOfType(typ) {
-		if index.KeyType() != r.checker.GetStringType() {
-			return r.unsupported()
-		}
-		items = append(items, "index: "+r.render(index.ValueType(), nil))
-	}
-	props := []string{}
-	for _, prop := range r.checker.GetPropertiesOfType(typ) {
-		// The checker prefixes internal names for symbol keys and private fields
-		// with an invalid UTF-8 byte. They are not JSON property names.
-		if !utf8.ValidString(prop.Name) || prop.Name == "__proto__" {
-			return r.unsupported()
-		}
-		if prop.Flags&(shimast.SymbolFlagsProperty|shimast.SymbolFlagsAccessor) == 0 {
-			continue
-		}
-		propType := r.checker.GetTypeOfSymbol(prop)
-		entry := utilityProperty{name: prop.Name, optional: prop.Flags&shimast.SymbolFlagsOptional != 0}
-		var sources []*shimast.Node
-		if decl := indexedPropertyDeclaration(prop); decl != nil {
-			if decl.ModifierFlags()&(shimast.ModifierFlagsPrivate|shimast.ModifierFlagsProtected) != 0 {
-				return r.unsupported()
-			}
-			if file := shimast.GetSourceFileOfNode(decl); file != nil {
-				entry.doc = jsDocForNode(file, decl)
-			}
-			sources = []*shimast.Node{decl.Type()}
-		}
-		props = append(props, renderPropertySignature(entry, r.render(propType, sources)))
-		if r.failed {
-			return r.unsupported()
-		}
-	}
-	items = append(items, "types: ["+strings.Join(props, ", ")+"]")
-	return "{" + strings.Join(items, ", ") + "}"
-}
-
 func (r *indexedTypeRenderer) defaultLibrarySymbol(symbol *shimast.Symbol) bool {
 	if symbol == nil || r.reg.program == nil || symbol.Flags&(shimast.SymbolFlagsClass|shimast.SymbolFlagsInterface) == 0 {
 		return false
@@ -873,27 +847,11 @@ func (r *indexedTypeRenderer) defaultLibrarySymbol(symbol *shimast.Symbol) bool 
 	return false
 }
 
-func (r *indexedTypeRenderer) hasBuiltInBase(typ *shimchecker.Type) bool {
-	work := []*shimchecker.Type{typ}
-	seen := map[*shimchecker.Type]bool{}
-	for len(work) > 0 {
-		base := work[len(work)-1]
-		work = work[:len(work)-1]
-		if base == nil || seen[base] || base.Flags()&shimchecker.TypeFlagsObject == 0 {
-			continue
-		}
-		seen[base] = true
-		if r.defaultLibrarySymbol(base.Symbol()) {
-			return true
-		}
-		if base.ObjectFlags()&shimchecker.ObjectFlagsReference != 0 {
-			base = base.Target()
-		}
-		if base != nil && base.AsInterfaceType() != nil {
-			work = append(work, r.checker.GetBaseTypes(base)...)
-		}
+func (r *indexedTypeRenderer) markerValue(typ *shimchecker.Type) string {
+	if typ.Flags()&shimchecker.TypeFlagsBooleanLiteral != 0 {
+		return "{kind: 10, literal: " + typiaLiteralExpr(typ.AsLiteralType().Value()) + "}"
 	}
-	return false
+	return r.render(typ, nil).expr
 }
 
 func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
@@ -908,7 +866,7 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 				if name == "OnUpdate" {
 					annotation = "tsf:onUpdate"
 				}
-				return typeAnnotationMarker(name, annotation, r.render(args[0], nil)), true
+				return typeAnnotationMarker(name, annotation, r.render(args[0], nil).expr), true
 			}
 			return r.unsupported(), true
 		case "MySQL", "DatabaseField", "TsfDatabaseFieldTag":
@@ -929,7 +887,7 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 						expr, _ := internalDatabaseTagMarkerExpr(annotation, r.databaseOptions(args[1]))
 						return expr, true
 					}
-					return typeAnnotationMarker(name, annotation, r.render(args[1], nil)), true
+					return typeAnnotationMarker(name, annotation, r.markerValue(args[1])), true
 				}
 			}
 			return r.unsupported(), true
@@ -937,6 +895,11 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	}
 	// Typia tags encode their name and payload as properties of a literal type.
 	// Read those literal values directly, without running the Typia renderer.
+	properties := r.checker.GetPropertiesOfType(typ)
+	if len(properties) != 1 || properties[0].Name != "typia.tag" ||
+		len(r.checker.GetIndexInfosOfType(typ)) != 0 || r.checker.TypeHasCallOrConstructSignatures(typ) {
+		return "", false
+	}
 	tag := shimchecker.Checker_getTypeOfPropertyOfType(r.checker, typ, "typia.tag")
 	if tag == nil {
 		return "", false
@@ -962,7 +925,7 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	if (strings.HasPrefix(name, "tsf:") && name != "tsf:validator" && name != "tsf:length") || strings.HasPrefix(name, "openapi:") {
 		payload := "{kind: 4}"
 		if value != nil {
-			payload = r.render(value, nil)
+			payload = r.markerValue(value)
 		}
 		return typeAnnotationMarker("TypeAnnotation", name, payload), true
 	}

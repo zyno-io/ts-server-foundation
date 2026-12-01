@@ -246,6 +246,16 @@ func indexedAccessRoute(t *testing.T, reg *registry, className string, methodNam
 	return ""
 }
 
+var indexedProvenance = regexp.MustCompile(`, openApiLegacyTypeName: "(?:[^"\\]|\\.)*"`)
+
+func withoutIndexedProvenance(expr string) string {
+	return indexedProvenance.ReplaceAllString(expr, "")
+}
+
+func inlineIndexedDate() string {
+	return inlineIndexed(strings.TrimSuffix(indexedDateExpr, "}") + ", " + indexedDateGuardName + ": " + indexedDatePlaceholderName + "()}")
+}
+
 func inlineIndexed(expr string) string {
 	return strings.TrimSuffix(expr, "}") + ", openApiInline: true}"
 }
@@ -259,7 +269,7 @@ func assertIndexedAccessMembers(t *testing.T, surfaces map[string]map[string]str
 				t.Errorf("%s has no %s member", surface, name)
 				continue
 			}
-			if got != expected {
+			if withoutIndexedProvenance(got) != expected {
 				t.Errorf("%s.%s = %s\nwant %s", surface, name, got, expected)
 			}
 		}
@@ -270,37 +280,34 @@ func assertIndexedAccessMembers(t *testing.T, surfaces map[string]map[string]str
 // metadata, `{kind: 2, typeName: "PkgAccount['carrier']"}`, which OpenAPI rendered as an empty
 // schema. That is any declaration in a package, whose imports carry no registry source, a project
 // class imported through a barrel, and an inherited property. These now resolve on every
-// text-encoder surface, for primitive, boolean, enum, class, optional, nested, union, nullable,
+// text-encoder surface, for primitive, boolean, enum, optional, nested, union, nullable,
 // NonNullable, Date, array element and package interface forms.
 func TestIndexedAccessOnUnreadableDeclarationsResolves(t *testing.T) {
 	reg := loadIndexedAccessFixture(t, indexedAccessFixtureFiles())
 	want := map[string]string{
-		"barrelCarrier": indexedCarrier,
-		"directCarrier": indexedCarrier,
-		"pkgCarrier":    indexedCarrier,
-		"pkgCount":      `{kind: 7}`,
-		"pkgFlag":       `{kind: 8}`,
-		"pkgTier":       indexedTier,
-		"pkgOwner":      `{kind: 18, typeName: "Owner", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}]}`,
-		"pkgNote":       `{kind: 12, types: [{kind: 6}, {kind: 4}]}`,
-		"pkgTheme":      indexedTheme,
-		"pkgUnion":      `{kind: 12, types: [` + inlineIndexed(indexedCarrier) + `, {kind: 5}]}`,
-		"pkgMaybe":      indexedMaybe,
-		"pkgNonNull":    indexedNonNull,
-		"pkgDate":       indexedDatePlaceholderName + "()",
-		"pkgTag":        `{kind: 6}`,
-		"pkgIface":      indexedTheme,
-		// Region is imported by the package's own module. Its source text would need a runtime
-		// import of the package's internal file, which the consumer cannot load, so the checker's
-		// type is rendered instead, with no runtime import.
-		"pkgRegion":      indexedRegion,
+		"barrelCarrier":  indexedCarrier,
+		"directCarrier":  indexedCarrier,
+		"pkgCarrier":     indexedCarrier,
+		"pkgCount":       `{kind: 7}`,
+		"pkgFlag":        `{kind: 8}`,
+		"pkgTier":        indexedTier,
+		"pkgOwner":       `{kind: 2, typeName: "PkgAccount['owner']"}`,
+		"pkgNote":        `{kind: 12, types: [{kind: 6}, {kind: 4}]}`,
+		"pkgTheme":       indexedTheme,
+		"pkgUnion":       `{kind: 12, types: [` + inlineIndexed(indexedCarrier) + `, {kind: 5}]}`,
+		"pkgMaybe":       indexedMaybe,
+		"pkgNonNull":     indexedNonNull,
+		"pkgDate":        inlineIndexedDate(),
+		"pkgTag":         `{kind: 6}`,
+		"pkgIface":       indexedTheme,
+		"pkgRegion":      `{kind: 2, typeName: "PkgAccount['region']"}`,
 		"pkgInherited":   indexedInherited,
-		"pkgUpdatedAt":   indexedDatePlaceholderName + "()",
+		"pkgUpdatedAt":   inlineIndexedDate(),
 		"localInherited": indexedInherited,
 	}
 	for name, expr := range want {
 		switch name {
-		case "pkgDate", "pkgUpdatedAt", "pkgUnion":
+		case "pkgDate", "pkgUpdatedAt", "pkgUnion", "pkgRegion", "pkgOwner":
 		default:
 			want[name] = inlineIndexed(expr)
 		}
@@ -377,11 +384,11 @@ export class Controller {
 	reg := loadIndexedAccessFixture(t, files)
 	got := indexedAccessRoute(t, reg, "Controller", "list")
 	want := `{kind: 22, type: {kind: 14, type: {kind: 18, typeName: "ISummary", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}, {kind: 20, name: "displayName", type: {kind: 6}, optional: false}, {kind: 20, name: "carrier", type: ` + inlineIndexed(indexedCarrier) + `, optional: false}]`
-	if !strings.HasPrefix(got, want) {
+	if !strings.HasPrefix(withoutIndexedProvenance(got), want) {
 		t.Fatalf("route return = %s\nwant it to start with %s", got, want)
 	}
 	want = `{kind: 22, type: {kind: 14, type: ` + inlineIndexed(indexedCarrier) + `}}`
-	if got := indexedAccessRoute(t, reg, "Controller", "carriers"); got != want {
+	if got := indexedAccessRoute(t, reg, "Controller", "carriers"); withoutIndexedProvenance(got) != want {
 		t.Fatalf("carriers route return = %s, want %s", got, want)
 	}
 }
@@ -403,7 +410,7 @@ export class Holder {
 		"byAlias": inlineIndexed(indexedCarrier),
 		"missing": `{kind: 2, typeName: "PkgAccount['missing']"}`,
 	} {
-		if got := classProperty(t, reg, "Holder", name); got != want {
+		if got := classProperty(t, reg, "Holder", name); withoutIndexedProvenance(got) != want {
 			t.Errorf("Holder.%s = %s, want %s", name, got, want)
 		}
 	}

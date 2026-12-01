@@ -117,7 +117,7 @@ func (template expressionTemplate) materialize(ec *shimprinter.EmitContext, impo
 					// Reject the entire access if the consumer cannot bind a Date
 					// used anywhere in the checked projection.
 					if !imports.canBindIndexedDate() {
-						return imports.indexedDate()
+						return indexedDateFallback(ec, literal)
 					}
 					properties := append([]*shimast.Node{}, literal.Properties.Nodes[:i]...)
 					properties = append(properties, literal.Properties.Nodes[i+1:]...)
@@ -136,6 +136,24 @@ func (template expressionTemplate) materialize(ec *shimprinter.EmitContext, impo
 		panic("tsf metadata compiler: runtime placeholder survived AST materialization")
 	}
 	return result
+}
+
+func indexedDateFallback(ec *shimprinter.EmitContext, literal *shimast.ObjectLiteralExpression) *shimast.Node {
+	expr := "{kind: 2}"
+	for _, property := range literal.Properties.Nodes {
+		name := property.Name()
+		if property.Kind == shimast.KindPropertyAssignment && name != nil && name.Text() == "openApiLegacyTypeName" {
+			if value := property.AsPropertyAssignment().Initializer; value != nil && shimast.IsStringLiteral(value) {
+				expr = "{kind: 2, typeName: " + quote(value.Text()) + "}"
+			}
+			break
+		}
+	}
+	template, err := parseExpressionTemplate(expr)
+	if err != nil {
+		panic(err)
+	}
+	return ec.Factory.DeepCloneNode(template.parsed)
 }
 
 func isIndexedDateGuard(property *shimast.Node) bool {
@@ -161,8 +179,6 @@ func materializeRuntimePlaceholder(node *shimast.Node, imports *astImportRegistr
 	}
 	args := call.Arguments.Nodes
 	switch call.Expression.Text() {
-	case indexedDatePlaceholderName:
-		return imports.indexedDate()
 	case runtimeNamespacePlaceholderName:
 		if len(args) == 2 && shimast.IsStringLiteral(args[0]) && shimast.IsStringLiteral(args[1]) {
 			return imports.namespace(args[0].Text(), args[1].Text())

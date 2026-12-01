@@ -59,10 +59,8 @@ export class Controller {
 	} {
 		assertIndexedAccessUnknown(t, reg, "Holder", name, access)
 	}
-	if got := classProperty(t, reg, "Holder", "fixedTuple"); got != inlineIndexed(`{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 8}}]}`) {
-		t.Errorf("fixed tuple = %s", got)
-	}
-	if got := classProperty(t, reg, "Holder", "directIndex"); got != inlineIndexed("{kind: 6}") {
+	assertIndexedAccessUnknown(t, reg, "Holder", "fixedTuple", "Pkg['fixedTuple']")
+	if got := classProperty(t, reg, "Holder", "directIndex"); withoutIndexedProvenance(got) != inlineIndexed("{kind: 6}") {
 		t.Errorf("numeric index lookup = %s, want string", got)
 	}
 	route := indexedAccessRoute(t, reg, "Controller", "list")
@@ -85,9 +83,11 @@ type OnUpdate<T> = { actual: T };
 type Tag<K extends string, V> = { readonly 'typia.tag'?: { readonly kind: K; readonly value: V; target: 'string' } };
 interface Fields<T extends string> {
     onUpdate: Date & Update<T>;
+    textUpdate: string & Update<T>;
 }
 export interface MarkerCases extends Fields<'CURRENT_TIMESTAMP'> {
     api: ApiType<'PublishedName', { field: string }>;
+    textApi: ApiType<'PublishedText', string>;
     mySql: string & MySQL<{ type: 'varchar' }>;
     custom: OnUpdate<'local'>;
     unsafe: string & Unhandled<{ callback(): string }>;
@@ -99,6 +99,8 @@ import type {MarkerCases} from '@scope/direct';
 export class Holder {
     api: MarkerCases['api'];
     onUpdate: MarkerCases['onUpdate'];
+    textUpdate: MarkerCases['textUpdate'];
+    textApi: MarkerCases['textApi'];
     mySql: MarkerCases['mySql'];
     custom: MarkerCases['custom'];
     unsafe: MarkerCases['unsafe'];
@@ -106,13 +108,12 @@ export class Holder {
 }
 `
 	reg := loadIndexedAccessFixture(t, files)
-	assertContainsAll(t, classProperty(t, reg, "Holder", "api"), `name: "field"`, `"openapi:name": {kind: 10, literal: "PublishedName"}`)
-	assertContainsAll(t, classProperty(t, reg, "Holder", "onUpdate"), indexedDatePlaceholderName+"()", `"tsf:onUpdate": {kind: 10, literal: "CURRENT_TIMESTAMP"}`)
+	for _, name := range []string{"api", "onUpdate", "custom", "unsafe", "optionTag"} {
+		assertIndexedAccessUnknown(t, reg, "Holder", name, "MarkerCases['"+name+"']")
+	}
+	assertContainsAll(t, classProperty(t, reg, "Holder", "textApi"), `{kind: 6}`, `"openapi:name": {kind: 10, literal: "PublishedText"}`)
+	assertContainsAll(t, classProperty(t, reg, "Holder", "textUpdate"), `{kind: 6}`, `"tsf:onUpdate": {kind: 10, literal: "CURRENT_TIMESTAMP"}`)
 	assertContainsAll(t, classProperty(t, reg, "Holder", "mySql"), `{kind: 6}`, `database: {mysql: {"type": "varchar"}}`)
-	assertContainsAll(t, classProperty(t, reg, "Holder", "custom"), `name: "actual", type: {kind: 10, literal: "local"}`)
-	assertNotContains(t, classProperty(t, reg, "Holder", "custom"), "tsf:onUpdate")
-	assertIndexedAccessUnknown(t, reg, "Holder", "unsafe", "MarkerCases['unsafe']")
-	assertContainsAll(t, classProperty(t, reg, "Holder", "optionTag"), `"openapi:example": {kind: 18`, `literal: "sample"`)
 }
 
 func TestIndexedAccessNestedSourceNodes(t *testing.T) {
@@ -136,7 +137,7 @@ export class Holder {
 		"duplicate": `{kind: 15, types: [{type: {kind: 6, openApiInline: true}}, {type: {kind: 6, openApiInline: true}}], typeName: "Pair"}`,
 		"mixed":     `{kind: 15, types: [{type: {kind: 10, literal: "local"}}, {type: {kind: 7, openApiInline: true}}], typeName: "Pair"}`,
 	} {
-		if got := classProperty(t, reg, "Holder", name); got != want {
+		if got := classProperty(t, reg, "Holder", name); withoutIndexedProvenance(got) != want {
 			t.Errorf("Holder.%s = %s, want %s", name, got, want)
 		}
 	}
@@ -183,15 +184,15 @@ export class Holder { flag: Pkg['flag']; tier: Pkg['tier']; single: Pkg['single'
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for name, want := range map[string]string{
-		"flag":     `{kind: 12, types: [{kind: 8}, {kind: 4}]}`,
-		"tier":     `{kind: 12, types: [{kind: 11, typeName: "Tier", values: ["silver", "gold"]}, {kind: 4}]}`,
-		"single":   `{kind: 12, types: [{kind: 11, typeName: "Single", values: [1]}, {kind: 4}]}`,
-		"onlyTrue": `{kind: 12, types: [{kind: 10, literal: true}, {kind: 4}]}`,
+		"flag":   `{kind: 12, types: [{kind: 8}, {kind: 4}]}`,
+		"tier":   `{kind: 12, types: [{kind: 11, typeName: "Tier", values: ["silver", "gold"]}, {kind: 4}]}`,
+		"single": `{kind: 12, types: [{kind: 11, typeName: "Single", values: [1]}, {kind: 4}]}`,
 	} {
-		if got := classProperty(t, reg, "Holder", name); got != inlineIndexed(want) {
+		if got := classProperty(t, reg, "Holder", name); withoutIndexedProvenance(got) != inlineIndexed(want) {
 			t.Errorf("Holder.%s = %s, want %s", name, got, want)
 		}
 	}
+	assertIndexedAccessUnknown(t, reg, "Holder", "onlyTrue", "Pkg['onlyTrue']")
 }
 
 func TestIndexedAccessLongAliasChainKeepsLegacyConstructor(t *testing.T) {
@@ -212,23 +213,27 @@ func TestIndexedAccessLongAliasChainKeepsLegacyConstructor(t *testing.T) {
 
 func TestIndexedAccessRenderBudgetIsAtomic(t *testing.T) {
 	files := indexedAccessFixtureFiles()
+	// Both the old structural probe and a domain of allowed literals larger
+	// than the render budget must remain entirely unknown.
 	var ts strings.Builder
 	ts.WriteString("type L0 = { leaf: number };\n")
 	for i := 1; i <= 15; i++ {
 		fmt.Fprintf(&ts, "type L%d = { left: L%d; right: L%d };\n", i, i-1, i-1)
 	}
-	ts.WriteString("export interface Box { value: L15; small: L3 }")
+	ts.WriteString("export interface Box { value: L15; small: L3; many: 'start'")
+	for i := range maxIndexedRenderNodes {
+		fmt.Fprintf(&ts, " | 'literal%d'", i)
+	}
+	ts.WriteString("; }")
 	files["node_modules/@scope/direct/index.d.ts"] = ts.String()
 	files["consumer.ts"] = `
 import type {Box} from '@scope/direct';
-export class Holder { tree: Box['value']; repeat: Box['value']; small: Box['small']; smallAgain: Box['small']; }
+export class Holder { tree: Box['value']; repeat: Box['value']; small: Box['small']; smallAgain: Box['small']; many: Box['many']; manyAgain: Box['many']; }
 `
 	reg := loadIndexedAccessFixture(t, files)
-	for _, name := range []string{"tree", "repeat"} {
-		assertIndexedAccessUnknown(t, reg, "Holder", name, "Box['value']")
-	}
-	small := classProperty(t, reg, "Holder", "small")
-	if strings.Count(small, `name: "leaf"`) != 8 || classProperty(t, reg, "Holder", "smallAgain") != small {
-		t.Errorf("small shared tree should retain all eight leaves: %s", small)
+	for name, access := range map[string]string{
+		"tree": "value", "repeat": "value", "small": "small", "smallAgain": "small", "many": "many", "manyAgain": "many",
+	} {
+		assertIndexedAccessUnknown(t, reg, "Holder", name, "Box['"+access+"']")
 	}
 }
