@@ -26,7 +26,8 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 		external:             map[string]map[string][]functionInfo{},
 		externalPackageRoots: loadPnpExternalPackageRoots(cwd),
 	}
-	for _, file := range prog.TSProgram.SourceFiles() {
+	sourceFiles := prog.TSProgram.SourceFiles()
+	for _, file := range sourceFiles {
 		if shouldSkipFile(file.FileName(), cwd) {
 			continue
 		}
@@ -58,6 +59,9 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 	}
 	for _, info := range reg.orderedFiles() {
 		collectGenericCalls(info, reg)
+	}
+	if reg.interfaceDocs != nil {
+		reg.interfaceDocs.files = sourceFiles
 	}
 	precomputeMetadataExpressions(reg, emitTypeAliases)
 	return reg
@@ -228,6 +232,7 @@ func collectTextDeclarations(info *fileInfo) {
 		params, defaults := interfaceTypeParametersFromHeader(header)
 		info.interfaces[name] = append(info.interfaces[name], interfaceInfo{
 			body: body, params: params, defaults: defaults, extends: interfaceExtendsFromHeader(header), exported: exported, pos: start, source: "text",
+			textNameEnd: afterName, textBodyStart: open + 1, textBodyEnd: close,
 		})
 		search = close + 1
 	}
@@ -259,6 +264,7 @@ func collectTextDeclarations(info *fileInfo) {
 }
 
 func collectAstDeclarations(info *fileInfo, reg *registry) {
+	var docCandidates []*shimast.Node
 	var walk func(*shimast.Node)
 	walk = func(node *shimast.Node) {
 		if node == nil {
@@ -284,6 +290,10 @@ func collectAstDeclarations(info *fileInfo, reg *registry) {
 				if index := textInterfaceDeclarationNearIndex(info.interfaces[name], node.Pos()); index >= 0 {
 					info.interfaces[name][index] = decl
 				} else {
+					if decls := info.interfaces[name]; len(decls) == 1 && decls[0].source == "text" &&
+						node.Parent == info.file.AsNode() {
+						docCandidates = append(docCandidates, node)
+					}
 					info.interfaces[name] = append(info.interfaces[name], decl)
 				}
 			}
@@ -294,6 +304,14 @@ func collectAstDeclarations(info *fileInfo, reg *registry) {
 		})
 	}
 	walk(info.file.AsNode())
+	for _, node := range docCandidates {
+		name := node.Name().Text()
+		decls := info.interfaces[name]
+		// Keep the base's two declarations and its normal selection rule.
+		if len(decls) == 2 && decls[0].source == "text" {
+			reg.registerInterfaceDocCandidate(info.file, &decls[0], node)
+		}
+	}
 }
 
 func hasTextInterfaceDeclarationNear(decls []interfaceInfo, pos int) bool {
@@ -640,7 +658,14 @@ func interfaceOwnProperties(info *fileInfo, decl interfaceInfo) []utilityPropert
 	if len(decl.properties) != 0 {
 		return withUtilityPropertyOwner(decl.properties, info)
 	}
-	return withUtilityPropertyOwner(propertiesFromBody(decl.body), info)
+	props := propertiesFromBody(decl.body)
+	if decl.recovery != nil && decl.recovery.matchesKeys(props) {
+		for i := range props {
+			props[i].recovery = decl.recovery
+			props[i].recoveryIndex = i
+		}
+	}
+	return withUtilityPropertyOwner(props, info)
 }
 
 func instantiateInterfaceReference(decl interfaceInfo, reference string) interfaceInfo {
@@ -660,6 +685,10 @@ func instantiateInterfaceDecl(decl interfaceInfo, args []string) interfaceInfo {
 			value = strings.TrimSpace(args[index])
 		} else if index < len(decl.defaults) && strings.TrimSpace(decl.defaults[index]) != "" {
 			value = strings.TrimSpace(decl.defaults[index])
+		}
+		// Only identifier substitutions keep the member boundaries verified for recovery.
+		if decl.recovery != nil && !isIdentifierName(value) {
+			decl.recovery = nil
 		}
 		replacements[param] = value
 		parameterPatterns = append(parameterPatterns, regexp.QuoteMeta(param))

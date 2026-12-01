@@ -37,9 +37,14 @@ type classEmissionPlan struct {
 
 type metadataTypeInterner struct {
 	names       map[string]string
+	references  map[string]string
 	expressions []expressionTemplate
 	prefix      string
 	err         error
+
+	recovery   *interfaceDocRecovery
+	sharedDocs map[int]bool
+	inlineDocs map[int]bool
 }
 
 func newMetadataTypeInterner(sourceText string) *metadataTypeInterner {
@@ -50,7 +55,15 @@ func newMetadataTypeInterner(sourceText string) *metadataTypeInterner {
 	return &metadataTypeInterner{names: map[string]string{}, prefix: prefix}
 }
 
-func (interner *metadataTypeInterner) reference(expr string) string {
+func (interner *metadataTypeInterner) reference(unexpanded string) string {
+	if reference := interner.references[unexpanded]; reference != "" {
+		return reference
+	}
+	var recovered map[int]bool
+	expr := interner.recovery.render(unexpanded, &recovered)
+	if reference := interner.names[expr]; reference != "" {
+		return interner.cacheReference(unexpanded, reference, recovered)
+	}
 	template, err := parseExpressionTemplate(expr)
 	if err != nil {
 		if interner.err == nil {
@@ -59,15 +72,24 @@ func (interner *metadataTypeInterner) reference(expr string) string {
 		return expr
 	}
 	if !isShareableMetadataType(template.parsed) {
+		addRecoveredSources(&interner.inlineDocs, recovered)
 		return expr
 	}
-	if name := interner.names[expr]; name != "" {
-		return fmt.Sprintf("%s(%s)", interner.prefix, name)
-	}
-	name := fmt.Sprintf("%d", len(interner.expressions))
-	interner.names[expr] = name
+	reference := fmt.Sprintf("%s(%d)", interner.prefix, len(interner.expressions))
+	interner.names[expr] = reference
 	interner.expressions = append(interner.expressions, template)
-	return fmt.Sprintf("%s(%s)", interner.prefix, name)
+	return interner.cacheReference(unexpanded, reference, recovered)
+}
+
+func (interner *metadataTypeInterner) cacheReference(unexpanded, reference string, recovered map[int]bool) string {
+	// Distinct inputs can expand to the same expression. Track all their docs
+	// so the size fallback can omit them in the next emission pass.
+	addRecoveredSources(&interner.sharedDocs, recovered)
+	if interner.references == nil {
+		interner.references = make(map[string]string)
+	}
+	interner.references[unexpanded] = reference
+	return reference
 }
 
 // Shared metadata is emitted at module scope. Only JSON data and primitive
@@ -93,6 +115,21 @@ func isShareableMetadataType(expression *shimast.Node) bool {
 }
 
 func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases bool, emitMetadataRuntimeImport bool) (emissionPlans, error) {
+	if reg.interfaceDocs == nil {
+		return buildEmissionPlansOnce(reg, program, emitTypeAliases, emitMetadataRuntimeImport)
+	}
+	for {
+		before := len(reg.interfaceDocs.suppressed)
+		plans, err := buildEmissionPlansOnce(reg, program, emitTypeAliases, emitMetadataRuntimeImport)
+		if len(reg.interfaceDocs.suppressed) == before {
+			return plans, err
+		}
+		// Rebuild from the same cached type expressions after omitting the
+		// offending declarations' recovered fields from every use.
+	}
+}
+
+func buildEmissionPlansOnce(reg *registry, program *driver.Program, emitTypeAliases bool, emitMetadataRuntimeImport bool) (emissionPlans, error) {
 	plans := emissionPlans{}
 	for _, info := range reg.orderedFiles() {
 		if info == nil || info.file == nil || info.file.IsDeclarationFile {
@@ -104,6 +141,16 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 			decodePureJSONAliases: emitMetadataRuntimeImport,
 		}
 		metadataTypes := newMetadataTypeInterner(info.file.Text())
+		metadataTypes.recovery = reg.interfaceDocs
+		var docsBySurface map[string]map[int]bool
+		recordDocs := func(surface string, docs map[int]bool) {
+			if len(docs) != 0 {
+				if docsBySurface == nil {
+					docsBySurface = make(map[string]map[int]bool)
+				}
+				docsBySurface[surface] = docs
+			}
+		}
 		if program != nil && program.TSProgram != nil {
 			plan.commonJS = program.TSProgram.GetEmitModuleFormatOfFile(info.file).String() == "CommonJS"
 		}
@@ -111,10 +158,14 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 			if call.nodePos < 0 {
 				return nil, fmt.Errorf("%s:%d: metadata call %s could not be correlated to a CallExpression", info.file.FileName(), call.pos, call.name)
 			}
+			metadataTypes.inlineDocs = nil
 			expr := metadataTypes.reference(cachedTypeExpr(info, reg, call.typeText, call.typeNode, call.pos, call.metadataText))
 			template, err := parseExpressionTemplate(expr)
 			if err != nil {
 				return nil, fmt.Errorf("%s:%d: metadata call %s: %w", info.file.FileName(), call.pos, call.name, err)
+			}
+			if len(metadataTypes.inlineDocs) != 0 {
+				recordDocs(fmt.Sprintf("call %s at %d", call.name, call.nodePos), metadataTypes.inlineDocs)
 			}
 			plan.calls[call.nodePos] = callEmissionPlan{
 				name:             call.name,
@@ -128,9 +179,13 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 			if class.ambient {
 				continue
 			}
+			metadataTypes.inlineDocs = nil
 			template, err := parseExpressionTemplate(classMetadata(info, reg, class, metadataTypes.reference))
 			if err != nil {
 				return nil, fmt.Errorf("%s:%d: class metadata for %s: %w", info.file.FileName(), class.pos, class.name, err)
+			}
+			if len(metadataTypes.inlineDocs) != 0 {
+				recordDocs(fmt.Sprintf("class %s at %d", class.name, class.pos), metadataTypes.inlineDocs)
 			}
 			plan.classes[class.pos] = classEmissionPlan{name: class.name, metadata: template}
 		}
@@ -141,8 +196,12 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 		if len(plan.metadataTypes) != 0 {
 			plan.metadataTypeResolver = metadataTypes.prefix
 		}
+		recordDocs("shared type registry", metadataTypes.sharedDocs)
 		if emitTypeAliases && !hasAliasMetadataSourceDeclaration(info.file) {
 			if expr := aliasMetadataExpression(info, reg); expr != "" {
+				var recovered map[int]bool
+				expr = reg.interfaceDocs.render(expr, &recovered)
+				recordDocs("exported aliases", recovered)
 				template, err := parseExpressionTemplate(expr)
 				if err != nil {
 					return nil, fmt.Errorf("%s: alias metadata: %w", info.file.FileName(), err)
@@ -151,7 +210,12 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 			}
 		}
 		if err := validateCompactMetadataSizes(info, plan); err != nil {
-			return nil, err
+			sizeErr, ok := err.(compactMetadataSizeError)
+			if !ok || len(docsBySurface[sizeErr.key]) == 0 {
+				return nil, err
+			}
+			reg.interfaceDocs.suppress(docsBySurface[sizeErr.key])
+			continue
 		}
 		if !emitMetadataRuntimeImport {
 			if requirement := metadataRuntimeRequirement(plan); requirement != "" {
@@ -170,6 +234,16 @@ func buildEmissionPlans(reg *registry, program *driver.Program, emitTypeAliases 
 	return plans, nil
 }
 
+type compactMetadataSizeError struct {
+	file, surface, key string
+	size               int
+}
+
+func (err compactMetadataSizeError) Error() string {
+	return fmt.Sprintf("%s: compact metadata for %s is %d bytes after graph interning; limit is %d bytes",
+		err.file, err.surface, err.size, maxCompactMetadataPayloadBytes)
+}
+
 func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error {
 	if info == nil || info.file == nil || plan == nil {
 		return nil
@@ -177,7 +251,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 	ec := shimprinter.NewEmitContext()
 	imports := newAstImportRegistry(ec, info.file, plan.commonJS)
 	runtimeReferences := newCompactMetadataRuntimeInterner(ec, info.file)
-	validate := func(surface string, template expressionTemplate, preserveArrayElements bool, inlinePureJSON bool) error {
+	validate := func(surface, key string, template expressionTemplate, preserveArrayElements bool, inlinePureJSON bool) error {
 		metadata := template.materialize(ec, imports)
 		encoding := compactMetadataEncodingForSizeGuard(
 			metadata,
@@ -188,13 +262,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 			inlinePureJSON,
 		)
 		if len(encoding.serialized) > maxCompactMetadataPayloadBytes {
-			return fmt.Errorf(
-				"%s: compact metadata for %s is %d bytes after graph interning; limit is %d bytes",
-				info.file.FileName(),
-				surface,
-				len(encoding.serialized),
-				maxCompactMetadataPayloadBytes,
-			)
+			return compactMetadataSizeError{info.file.FileName(), surface, key, len(encoding.serialized)}
 		}
 		return nil
 	}
@@ -206,7 +274,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 	sort.Ints(classPositions)
 	for _, position := range classPositions {
 		class := plan.classes[position]
-		if err := validate("class "+class.name, class.metadata, false, false); err != nil {
+		if err := validate("class "+class.name, fmt.Sprintf("class %s at %d", class.name, position), class.metadata, false, false); err != nil {
 			return err
 		}
 	}
@@ -217,12 +285,12 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 	sort.Ints(callPositions)
 	for _, position := range callPositions {
 		call := plan.calls[position]
-		if err := validate("call "+call.name, call.metadata, false, false); err != nil {
+		if err := validate("call "+call.name, fmt.Sprintf("call %s at %d", call.name, position), call.metadata, false, false); err != nil {
 			return err
 		}
 	}
 	if plan.aliases != nil {
-		if err := validate("exported aliases", *plan.aliases, false, !plan.decodePureJSONAliases); err != nil {
+		if err := validate("exported aliases", "exported aliases", *plan.aliases, false, !plan.decodePureJSONAliases); err != nil {
 			return err
 		}
 	}
@@ -241,12 +309,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 			false,
 		)
 		if len(encoding.serialized) > maxCompactMetadataPayloadBytes {
-			return fmt.Errorf(
-				"%s: compact metadata for shared type registry is %d bytes after graph interning; limit is %d bytes",
-				info.file.FileName(),
-				len(encoding.serialized),
-				maxCompactMetadataPayloadBytes,
-			)
+			return compactMetadataSizeError{info.file.FileName(), "shared type registry", "shared type registry", len(encoding.serialized)}
 		}
 	}
 	return nil
@@ -314,14 +377,14 @@ func aliasMetadataExpression(info *fileInfo, reg *registry) string {
 	for _, name := range names {
 		if alias, ok := info.aliases[name]; ok {
 			if len(alias.params) == 0 {
-				if expr := cachedAliasTypeExpr(info, reg, alias); expr != "" && !metadataExprTooLarge(expr) {
+				if expr := cachedAliasTypeExpr(info, reg, alias); expr != "" && fitsAliasMetadata(reg, expr) {
 					entries = append(entries, quote(name)+": "+withTypeDocs(withTypeName(expr, name), alias.doc))
 				}
 			}
 			continue
 		}
 		if decl, ok := chooseInterface(info, name, 0); ok {
-			if expr := interfaceObjectLiteralExpr(info, reg, name, decl, &typeContext{seen: map[string]bool{}}); !metadataExprTooLarge(expr) {
+			if expr := interfaceObjectLiteralExpr(info, reg, name, decl, &typeContext{seen: map[string]bool{}}); fitsAliasMetadata(reg, expr) {
 				entries = append(entries, quote(name)+": "+expr)
 			}
 			continue
@@ -332,14 +395,14 @@ func aliasMetadataExpression(info *fileInfo, reg *registry) string {
 		}
 		if alias, owner, _, ok := resolveExportedAlias(info, reg, name, map[string]bool{}); ok {
 			if len(alias.params) == 0 {
-				if expr := cachedAliasTypeExpr(owner, reg, alias); expr != "" && !metadataExprTooLarge(expr) {
+				if expr := cachedAliasTypeExpr(owner, reg, alias); expr != "" && fitsAliasMetadata(reg, expr) {
 					entries = append(entries, quote(name)+": "+withTypeDocs(withTypeName(expr, name), alias.doc))
 				}
 			}
 			continue
 		}
 		if decl, owner, _, ok := resolveExportedInterfaceDecl(info, reg, name, map[string]bool{}); ok {
-			if expr := interfaceObjectLiteralExpr(owner, reg, name, decl, &typeContext{seen: map[string]bool{}}); !metadataExprTooLarge(expr) {
+			if expr := interfaceObjectLiteralExpr(owner, reg, name, decl, &typeContext{seen: map[string]bool{}}); fitsAliasMetadata(reg, expr) {
 				entries = append(entries, quote(name)+": "+expr)
 			}
 		}
@@ -408,6 +471,24 @@ func cachedAliasTypeExpr(info *fileInfo, reg *registry, alias aliasInfo) string 
 		return alias.metadataText
 	}
 	return internalTypeExprForNode(info, reg, alias.body, alias.typeNode, alias.pos)
+}
+
+func fitsAliasMetadata(reg *registry, expr string) bool {
+	if !strings.Contains(expr, recoveredDocStart) {
+		return !metadataExprTooLarge(expr)
+	}
+	if metadataExprTooLarge(expr) && metadataExprTooLarge(withoutRecoveredDocs(expr)) {
+		return false
+	}
+	var recovered map[int]bool
+	if !metadataExprTooLarge(reg.interfaceDocs.render(expr, &recovered)) {
+		return true
+	}
+	if len(recovered) == 0 {
+		return false
+	}
+	reg.interfaceDocs.suppress(recovered)
+	return true
 }
 
 func metadataExprTooLarge(expr string) bool {
