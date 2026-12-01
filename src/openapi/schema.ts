@@ -662,6 +662,10 @@ function schemaForNamedAliasComponent(baseName: string, type: Type, context: Ope
 
 function getNamedAliasComponentName(type: Type): string | undefined {
     if (!isNamedAliasComponentType(type)) return undefined;
+    if (type.kind === ReflectionKind.enum) {
+        const inline = type.annotations?.['openapi:inline'];
+        if (inline?.kind === ReflectionKind.literal && inline.literal === true) return undefined;
+    }
 
     const rawName = getWrappedOpenApiName(type) ?? (type as Type & { typeName?: string }).typeName;
     if (rawName && isIntrinsicTypeName(rawName)) return undefined;
@@ -1057,7 +1061,10 @@ function typeSignature(type: Type, seen: Set<Type>): string {
         case ReflectionKind.literal:
             return `literal:${String(unwrapped.literal)}`;
         case ReflectionKind.enum:
-            return `enum:${JSON.stringify(unwrapped.values.map(value => JSON.stringify([typeof value, String(value)])).sort())}`;
+            return `enum:${unwrapped.values
+                .map(value => String(value))
+                .sort()
+                .join('|')}`;
         case ReflectionKind.string:
         case ReflectionKind.templateLiteral:
         case ReflectionKind.number:

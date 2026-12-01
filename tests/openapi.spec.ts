@@ -2064,21 +2064,29 @@ describe('openapi', () => {
         }
     });
 
-    it('distinguishes same-name enum components by value type and boundaries', () => {
+    it('preserves legacy enum names when indexed access discovers another enum first', () => {
         const context = createOpenApiSchemaContext();
         const enumSchema = (typeName: string, values: Array<string | number>) =>
             typeToOpenApiSchema({ kind: ReflectionKind.enum, typeName, values }, context);
 
+        const inferredEnum: Type = {
+            kind: ReflectionKind.enum,
+            typeName: 'Tier',
+            values: ['package'],
+            annotations: { 'openapi:inline': { kind: ReflectionKind.literal, literal: true } }
+        };
+        assert.deepStrictEqual(typeToOpenApiSchema(inferredEnum, context), { enum: ['package'], type: 'string' });
         assert.deepStrictEqual(enumSchema('Tier', [1]), { $ref: '#/components/schemas/Tier' });
-        assert.deepStrictEqual(enumSchema('Tier', ['1']), { $ref: '#/components/schemas/Tier_2' });
+        assert.deepStrictEqual(enumSchema('Tier', ['1']), { $ref: '#/components/schemas/Tier' });
+        assert.deepStrictEqual(enumSchema('Tier', ['production']), { $ref: '#/components/schemas/Tier_2' });
         assert.deepStrictEqual(context.schemas.Tier, { enum: [1], type: 'number' });
-        assert.deepStrictEqual(context.schemas.Tier_2, { enum: ['1'], type: 'string' });
+        assert.deepStrictEqual(context.schemas.Tier_2, { enum: ['production'], type: 'string' });
 
         assert.deepStrictEqual(enumSchema('PipeValues', ['a|b']), { $ref: '#/components/schemas/PipeValues' });
-        assert.deepStrictEqual(enumSchema('PipeValues', ['a', 'b']), { $ref: '#/components/schemas/PipeValues_2' });
-        assert.deepStrictEqual(enumSchema('PipeValues', ['b', 'a']), { $ref: '#/components/schemas/PipeValues_2' });
+        assert.deepStrictEqual(enumSchema('PipeValues', ['a', 'b']), { $ref: '#/components/schemas/PipeValues' });
+        assert.deepStrictEqual(enumSchema('PipeValues', ['production']), { $ref: '#/components/schemas/PipeValues_2' });
         assert.deepStrictEqual(context.schemas.PipeValues, { enum: ['a|b'], type: 'string' });
-        assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['a', 'b'], type: 'string' });
+        assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['production'], type: 'string' });
     });
 
     it('documents numeric enums and number literal unions as numbers', () => {
