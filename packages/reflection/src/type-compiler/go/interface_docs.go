@@ -7,21 +7,28 @@ import (
 	"unicode"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
+	shimchecker "github.com/microsoft/typescript-go/shim/checker"
 	shimparser "github.com/microsoft/typescript-go/shim/parser"
 	shimscanner "github.com/microsoft/typescript-go/shim/scanner"
 )
 
 type interfaceDocRecovery struct {
-	files         []*shimast.SourceFile
-	names         map[string]uint8
-	indexed       bool
-	candidates    []*interfaceDocCandidate
-	suppressed    map[int]bool
-	unsafeImports map[*fileInfo]bool
-	classNames    map[string]uint8
-	importAliases map[string]string
-	sharedAliases map[string]bool
-	openAPINames  map[string]uint8
+	files          []*shimast.SourceFile
+	checker        *shimchecker.Checker
+	names          map[string]interfaceDocName
+	indexed        bool
+	candidates     []*interfaceDocCandidate
+	suppressed     map[int]bool
+	unsafeImports  map[*fileInfo]bool
+	componentNames map[string]uint8
+	importAliases  map[string]string
+	sharedAliases  map[string]bool
+	openAPINames   map[string]uint8
+}
+
+type interfaceDocName struct {
+	declaration *shimast.Node
+	count       uint8
 }
 
 type interfaceDocCandidate struct {
@@ -53,10 +60,13 @@ func (reg *registry) registerInterfaceDocCandidate(file *shimast.SourceFile, tex
 		return
 	}
 	if reg.interfaceDocs == nil {
-		reg.interfaceDocs = &interfaceDocRecovery{names: make(map[string]uint8)}
+		reg.interfaceDocs = &interfaceDocRecovery{
+			checker: reg.checker,
+			names:   make(map[string]interfaceDocName),
+		}
 	}
 	recovery := reg.interfaceDocs
-	recovery.names[node.Name().Text()] = 0
+	recovery.names[node.Name().Text()] = interfaceDocName{declaration: node}
 	text.recovery = &interfaceDocCandidate{
 		file: file, node: node, recovery: recovery, id: len(recovery.candidates),
 		bodyStart: text.textBodyStart, bodyEnd: text.textBodyEnd,
@@ -104,9 +114,16 @@ func (r *interfaceDocRecovery) hasUnverifiedImports(info *fileInfo) bool {
 	return unsafe
 }
 
-func (r *interfaceDocRecovery) sharedClassName(name string) bool {
-	r.indexProgram()
-	return r.classNames[name] > 1
+func (reg *registry) guardRecoveredComponentName(expr, name string) string {
+	if reg == nil || reg.interfaceDocs == nil || !strings.Contains(expr, recoveredDocStart) {
+		return expr
+	}
+	recovery := reg.interfaceDocs
+	recovery.indexProgram()
+	if recovery.componentNames[name] > 1 || recovery.openAPINames[name] != 0 {
+		return withoutRecoveredDocs(expr)
+	}
+	return expr
 }
 
 func (r *interfaceDocRecovery) sharedImportAlias(name string) bool {
@@ -125,7 +142,8 @@ func (r *interfaceDocRecovery) guardOpenAPIName(expr string) string {
 	}
 	r.indexProgram()
 	for _, match := range recoveredOpenAPIName.FindAllStringSubmatch(expr, -1) {
-		if r.openAPINames[match[1]] > 1 {
+		name, err := strconv.Unquote(match[1])
+		if err == nil && (r.openAPINames[name] > 1 || r.componentNames[name] != 0) {
 			return withoutRecoveredDocs(expr)
 		}
 	}
@@ -134,7 +152,22 @@ func (r *interfaceDocRecovery) guardOpenAPIName(expr string) string {
 
 func (r *interfaceDocRecovery) unique(name string) bool {
 	r.indexProgram()
-	return r.names[name] == 1
+	return r.names[name].count == 1
+}
+
+// An unrenamed import of the same declaration introduces no competing DTO under
+// this name. Keep counting imports whose target is unknown, merged or different.
+func (r *interfaceDocRecovery) importsInterface(node, declaration *shimast.Node) bool {
+	if r.checker == nil || node.Kind != shimast.KindImportSpecifier || node.AsImportSpecifier().PropertyName != nil {
+		return false
+	}
+	symbol := r.checker.GetSymbolAtLocation(node.Name())
+	if symbol == nil || symbol.Flags&shimast.SymbolFlagsAlias == 0 ||
+		len(symbol.Declarations) != 1 || symbol.Declarations[0] != node {
+		return false
+	}
+	target := shimchecker.Checker_getAliasedSymbol(r.checker, symbol)
+	return target != nil && len(target.Declarations) == 1 && target.Declarations[0] == declaration
 }
 
 func (r *interfaceDocRecovery) indexProgram() {
@@ -142,7 +175,7 @@ func (r *interfaceDocRecovery) indexProgram() {
 		return
 	}
 	// Visit the whole program once, including files excluded from reflection.
-	r.classNames = make(map[string]uint8)
+	r.componentNames = make(map[string]uint8)
 	r.importAliases = make(map[string]string)
 	r.sharedAliases = make(map[string]bool)
 	r.openAPINames = make(map[string]uint8)
@@ -151,13 +184,15 @@ func (r *interfaceDocRecovery) indexProgram() {
 		if name := interfaceDocDeclarationName(node); name != nil &&
 			(name.Kind == shimast.KindIdentifier || name.Kind == shimast.KindStringLiteral) {
 			key := name.Text()
-			if count, tracked := r.names[key]; tracked && count < 2 {
-				r.names[key] = count + 1
+			if entry, tracked := r.names[key]; tracked && entry.count < 2 && !r.importsInterface(node, entry.declaration) {
+				entry.count++
+				r.names[key] = entry
 			}
 			switch node.Kind {
-			case shimast.KindClassDeclaration, shimast.KindClassExpression:
-				if r.classNames[key] < 2 {
-					r.classNames[key]++
+			case shimast.KindClassDeclaration, shimast.KindClassExpression, shimast.KindInterfaceDeclaration,
+				shimast.KindTypeAliasDeclaration, shimast.KindJSTypeAliasDeclaration:
+				if r.componentNames[key] < 2 {
+					r.componentNames[key]++
 				}
 			case shimast.KindImportSpecifier:
 				specifier := node.AsImportSpecifier()
@@ -174,9 +209,11 @@ func (r *interfaceDocRecovery) indexProgram() {
 		if node.Kind == shimast.KindTypeReference {
 			name := node.AsTypeReferenceNode().TypeName
 			args := node.TypeArguments()
-			if name.Kind == shimast.KindIdentifier && name.Text() == "ApiName" && len(args) == 1 && args[0].Kind == shimast.KindLiteralType {
+			if name.Kind == shimast.KindIdentifier &&
+				((name.Text() == "ApiName" && len(args) == 1) || (name.Text() == "ApiType" && len(args) == 2)) &&
+				args[0].Kind == shimast.KindLiteralType {
 				if literal := args[0].AsLiteralTypeNode().Literal; shimast.IsStringLiteral(literal) {
-					key := quote(literal.Text())
+					key := literal.Text()
 					if r.openAPINames[key] < 2 {
 						r.openAPINames[key]++
 					}

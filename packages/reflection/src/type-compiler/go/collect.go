@@ -647,14 +647,20 @@ func interfaceFullProperties(info *fileInfo, reg *registry, decl interfaceInfo, 
 	seen[key] = true
 	props := []utilityProperty{}
 	for _, base := range decl.extends {
+		first := len(props)
 		baseDecl, owner, _, ok := resolveInterfaceDeclRefAt(info, reg, base, decl.pos)
 		if ok {
 			baseDecl = instantiateInterfaceReference(baseDecl, base)
 			props = append(props, interfaceFullProperties(owner, reg, baseDecl, seen)...)
-			continue
-		}
-		if baseProps, _, ok := utilitySourceProperties(info, reg, base, &typeContext{seen: map[string]bool{}, pos: decl.pos}); ok {
+		} else if baseProps, _, ok := utilitySourceProperties(info, reg, base, &typeContext{seen: map[string]bool{}, pos: decl.pos}); ok {
 			props = append(props, baseProps...)
+		}
+		// Flattening inheritance drops the file where the base was resolved.
+		// Carry the import guard with those properties through subsequent bases.
+		if len(props) > first && reg != nil && reg.interfaceDocs.hasUnverifiedImports(info) {
+			for i := first; i < len(props); i++ {
+				props[i].skipRecoveredDocs = true
+			}
 		}
 	}
 	props = append(props, interfaceOwnProperties(info, decl)...)
