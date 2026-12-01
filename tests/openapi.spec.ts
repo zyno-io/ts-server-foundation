@@ -32,6 +32,7 @@ import {
     type LessThan,
     jsonResponse,
     JsonResponseResult,
+    listOpenApiTypeProperties,
     OkResponse,
     openapi,
     ParsedJwt,
@@ -2087,6 +2088,94 @@ describe('openapi', () => {
         assert.deepStrictEqual(enumSchema('PipeValues', ['production']), { $ref: '#/components/schemas/PipeValues_2' });
         assert.deepStrictEqual(context.schemas.PipeValues, { enum: ['a|b'], type: 'string' });
         assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['production'], type: 'string' });
+    });
+
+    it('keeps indexed-access object shapes inline without taking a legacy name or creating a self-reference', () => {
+        const foreign: Type = {
+            kind: ReflectionKind.objectLiteral,
+            typeName: 'Owner',
+            openApiInline: true,
+            types: [{ kind: ReflectionKind.propertySignature, name: 'external', type: { kind: ReflectionKind.string }, optional: false }]
+        };
+        const local: Type = {
+            kind: ReflectionKind.objectLiteral,
+            typeName: 'Owner',
+            types: [{ kind: ReflectionKind.propertySignature, name: 'existing', type: { kind: ReflectionKind.number }, optional: false }]
+        };
+        const expected = { type: 'object', properties: { external: { type: 'string' } }, required: ['external'] };
+        const context = createOpenApiSchemaContext();
+        assert.deepStrictEqual(typeToOpenApiSchema(foreign, context), expected);
+        assert.deepStrictEqual(Object.keys(context.schemas), []);
+        assert.deepStrictEqual(typeToOpenApiSchema(local, context), { $ref: '#/components/schemas/Owner' });
+        assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
+
+        const nestedContext = createOpenApiSchemaContext();
+        const nested: Type = {
+            ...local,
+            types: [...local.types, { kind: ReflectionKind.propertySignature, name: 'packageOwner', type: foreign, optional: false }]
+        };
+        assert.deepStrictEqual(typeToOpenApiSchema(nested, nestedContext), { $ref: '#/components/schemas/Owner' });
+        assert.deepStrictEqual(nestedContext.schemas.Owner?.properties?.packageOwner, expected);
+        assert.deepStrictEqual(Object.keys(nestedContext.schemas), ['Owner']);
+
+        const wrapped: Type = {
+            kind: ReflectionKind.intersection,
+            openApiInline: true,
+            types: [
+                { ...foreign, openApiInline: undefined },
+                {
+                    kind: ReflectionKind.unknown,
+                    annotations: { 'openapi:name': { kind: ReflectionKind.literal, literal: 'PublishedOwner' } }
+                }
+            ]
+        };
+        assert.deepStrictEqual(typeToOpenApiSchema(wrapped, context), expected);
+        assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
+
+        const group: Type = {
+            kind: ReflectionKind.objectLiteral,
+            openApiInline: true,
+            types: [{ kind: ReflectionKind.propertySignature, name: 'owner', type: { ...foreign, openApiInline: undefined } }]
+        };
+        const [property] = listOpenApiTypeProperties(group);
+        assert.deepStrictEqual(typeToOpenApiSchema(property!.type, context), expected);
+        assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
+    });
+
+    it('merges overlapping finite domains for indexed-access unions', () => {
+        const a: Type = { kind: ReflectionKind.enum, typeName: 'A', values: ['same', 'one'] };
+        const b: Type = { kind: ReflectionKind.enum, typeName: 'B', values: ['same', 'two'] };
+        const same: Type = { kind: ReflectionKind.literal, literal: 'same' };
+        const context = createOpenApiSchemaContext();
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, openApiInline: true, types: [a, b] }, context), {
+            type: 'string',
+            enum: ['same', 'one', 'two']
+        });
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, openApiInline: true, types: [a, same] }, context), {
+            type: 'string',
+            enum: ['same', 'one']
+        });
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, types: [{ ...a, openApiInline: true }, same] }, context), {
+            anyOf: [
+                { type: 'string', enum: ['same', 'one'] },
+                { type: 'string', enum: ['same'] }
+            ]
+        });
+        assert.deepStrictEqual(Object.keys(context.schemas), []);
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, types: [a, b] }, context), {
+            oneOf: [{ $ref: '#/components/schemas/A' }, { $ref: '#/components/schemas/B' }]
+        });
+    });
+
+    it('reserves binary upload schemas for FileUpload metadata', () => {
+        const context = createOpenApiSchemaContext();
+        const fileEnum: Type = { kind: ReflectionKind.enum, typeName: 'FileUpload', values: ['yes', 'no'], openApiInline: true };
+        assert.deepStrictEqual(typeToOpenApiSchema(fileEnum, context), { type: 'string', enum: ['yes', 'no'] });
+        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.class, typeName: 'FileUpload', classType: FileUpload }, context), {
+            type: 'string',
+            format: 'binary'
+        });
+        assert.deepStrictEqual(Object.keys(context.schemas), []);
     });
 
     it('documents numeric enums and number literal unions as numbers', () => {

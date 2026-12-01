@@ -31,6 +31,8 @@ export type AbstractClassType<T = any> = abstract new (...args: any[]) => T;
 export interface TypeBase<K extends ReflectionKind = ReflectionKind> {
     kind: K;
     typeName?: string;
+    /** Describes this projection inline in OpenAPI without allocating component names. */
+    openApiInline?: boolean;
     /** JSDoc description: the summary paragraph, then any further paragraphs separated by a blank line. */
     description?: string;
     /** Text of a JSDoc `@deprecated` tag; an empty string when the tag has no text. */

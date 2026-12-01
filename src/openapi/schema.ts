@@ -27,6 +27,15 @@ export interface OpenApiSchemaContext {
     unlistedExtension: string;
 }
 
+// Keep every descendant of a checked projection inline while sharing the
+// caller's options. Entering the scope does not reserve any component names.
+const inlineSchemaContexts = new WeakSet<OpenApiSchemaContext>();
+
+function isInlineOpenApiType(type: Type): boolean {
+    const inline = type.annotations?.['openapi:inline'];
+    return type.openApiInline === true || (inline?.kind === ReflectionKind.literal && inline.literal === true);
+}
+
 export interface OpenApiTypeProperty {
     name: string;
     type: Type;
@@ -135,11 +144,12 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
     }
 
     if (unwrapped.kind === ReflectionKind.objectLiteral) {
+        // Query and header groups render these properties separately.
         return collectObjectLiteralProperties(unwrapped)
             .filter(property => !isTypiaInternalTagProperty(property))
             .map(property => ({
                 name: String(property.name),
-                type: property.type,
+                type: wrapOpenApiType(property.type, unwrapped, undefined),
                 required: property.optional !== true && !allowsUndefined(property.type),
                 description: property.description,
                 deprecated: property.deprecated,
@@ -148,7 +158,11 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
             }));
     }
 
-    if (unwrapped.kind === ReflectionKind.intersection) return mergeOpenApiIntersectionProperties(unwrapped);
+    if (unwrapped.kind === ReflectionKind.intersection) {
+        const properties = mergeOpenApiIntersectionProperties(unwrapped);
+        if (!isInlineOpenApiType(unwrapped)) return properties;
+        return properties.map(property => ({ ...property, type: wrapOpenApiType(property.type, unwrapped, undefined) }));
+    }
 
     return [];
 }
@@ -156,11 +170,11 @@ export function listOpenApiTypeProperties(type: Type): OpenApiTypeProperty[] {
 export function unwrapOpenApiType(type: Type): Type {
     const openApiName = getOpenApiName(type);
     const httpInner = getHttpAliasInnerType(type);
-    if (httpInner) return wrapOpenApiTypeName(unwrapOpenApiType(httpInner), openApiName);
-    if (type.kind === ReflectionKind.promise) return wrapOpenApiTypeName(unwrapOpenApiType(type.type), openApiName);
+    if (httpInner) return wrapOpenApiType(unwrapOpenApiType(httpInner), type, openApiName);
+    if (type.kind === ReflectionKind.promise) return wrapOpenApiType(unwrapOpenApiType(type.type), type, openApiName);
     if (type.kind === ReflectionKind.intersection) {
         const hasOpenApiWrapper = type.types.some(item => isHttpMarkerType(item) || isOpenApiNameMarkerType(item));
-        if (!hasOpenApiWrapper) return wrapOpenApiTypeName(type, openApiName);
+        if (!hasOpenApiWrapper) return wrapOpenApiType(type, type, openApiName);
         const meaningful = type.types.filter(
             item =>
                 item.kind !== ReflectionKind.never &&
@@ -168,9 +182,9 @@ export function unwrapOpenApiType(type: Type): Type {
                 !isHttpMarkerType(item) &&
                 !isOpenApiNameMarkerType(item)
         );
-        return wrapOpenApiTypeName(unwrapOpenApiType(meaningful[0] ?? type), openApiName);
+        return wrapOpenApiType(meaningful[0] ? unwrapOpenApiType(meaningful[0]) : type, type, openApiName);
     }
-    return wrapOpenApiTypeName(type, openApiName);
+    return wrapOpenApiType(type, type, openApiName);
 }
 
 function getHttpAliasInnerType(type: Type): Type | undefined {
@@ -289,6 +303,10 @@ function typeToOpenApiSchemaInternal(
     const openApiType = unwrapOpenApiType(type);
     const nullable = isNullable(openApiType);
     const unwrapped = unwrapNullable(openApiType);
+    if (!inlineSchemaContexts.has(context) && (isInlineOpenApiType(openApiType) || isInlineOpenApiType(unwrapped))) {
+        context = { ...context };
+        inlineSchemaContexts.add(context);
+    }
     const schema = schemaForNonNullableType(unwrapped, context, preserveNamedAliases);
     if (nullable) return withNullableSchema(schema);
     return schema;
@@ -309,14 +327,15 @@ function schemaForNonNullableType(
 
     if (isUUIDType(type)) return { type: 'string', format: 'uuid' };
 
-    if (preserveNamedAliases) {
+    const inline = inlineSchemaContexts.has(context);
+    if (preserveNamedAliases && !inline) {
         const named = schemaForNamedAlias(type, context);
         if (named) return named;
     }
 
     if (type.kind === ReflectionKind.union) return schemaForUnion(type, context);
 
-    const componentReference = schemaForKnownComponentReference(type, context);
+    const componentReference = inline ? undefined : schemaForKnownComponentReference(type, context);
     if (componentReference) return componentReference;
 
     switch (type.kind) {
@@ -345,11 +364,14 @@ function schemaForNonNullableType(
             return schemaForEnum(type.values);
         case ReflectionKind.array:
             return { type: 'array', items: typeToOpenApiSchema(type.type, context) };
-        case ReflectionKind.tuple:
+        case ReflectionKind.tuple: {
+            const itemSchemas = type.types.map(item => typeToOpenApiSchema(item.type, context));
+            const useAnyOf = inline || type.types.some(item => isInlineOpenApiType(unwrapOpenApiType(item.type)));
             return {
                 type: 'array',
-                items: type.types.length ? { oneOf: type.types.map(item => typeToOpenApiSchema(item.type, context)) } : {}
+                items: itemSchemas.length ? { [useAnyOf ? 'anyOf' : 'oneOf']: itemSchemas } : {}
             };
+        }
         case ReflectionKind.class:
             return schemaForClass(type, context);
         case ReflectionKind.objectLiteral:
@@ -367,6 +389,7 @@ function schemaForClass(type: TypeClass, context: OpenApiSchemaContext): OpenApi
     if (isOpenApiClassType(type, Date)) return { type: 'string', format: 'date-time' };
     if (isOpenApiClassType(type, Uint8Array) || isOpenApiClassType(type, Buffer)) return { type: 'string', format: 'binary' };
     if (isOpenApiClassType(type, FileUpload)) return schemaForFileUpload(type);
+    if (inlineSchemaContexts.has(context)) return {};
 
     const name = getClassComponentName(type, context);
     // The class reference in a type position does not carry the class's JSDoc; read it from the class.
@@ -406,7 +429,7 @@ function openApiPlainValue(type: Type): unknown {
 function schemaForObjectLiteral(type: TypeObjectLiteral, context: OpenApiSchemaContext): OpenApiSchemaObject | OpenApiReferenceObject {
     if (isIntrinsicObjectLiteral(type)) return { type: 'object', additionalProperties: true };
 
-    const component = getObjectLiteralComponentName(type, context);
+    const component = inlineSchemaContexts.has(context) ? undefined : getObjectLiteralComponentName(type, context);
     const indexType = getObjectLiteralIndexType(type);
     if (!component) return schemaForProperties(listOpenApiTypeProperties(type), context, type.description, indexType);
     return schemaForComponent(component.name, listOpenApiTypeProperties(type), context, type.description, indexType, {
@@ -426,7 +449,7 @@ function schemaForIntersection(
 ): OpenApiSchemaObject | OpenApiReferenceObject {
     const properties = listOpenApiTypeProperties(type);
     if (properties.length) {
-        const name = getIntersectionComponentName(type, context);
+        const name = inlineSchemaContexts.has(context) ? undefined : getIntersectionComponentName(type, context);
         if (name) return schemaForComponent(name, properties, context, type.description);
         return schemaForProperties(properties, context, type.description);
     }
@@ -511,6 +534,19 @@ function schemaForUnion(type: Type, context: OpenApiSchemaContext): OpenApiSchem
             ...nonNull.map(item => (item.kind === ReflectionKind.literal ? item.literal : undefined)),
             ...(nullable ? [null] : [])
         ]);
+    }
+
+    const inline = inlineSchemaContexts.has(context);
+    if (inline && nonNull.every(item => item.kind === ReflectionKind.enum || item.kind === ReflectionKind.literal)) {
+        return schemaForEnum([
+            ...nonNull.flatMap(item => (item.kind === ReflectionKind.enum ? item.values : [item.literal])),
+            ...(nullable ? [null] : [])
+        ]);
+    }
+    if (inline || nonNull.some(item => isInlineOpenApiType(unwrapOpenApiType(item)))) {
+        // The checker can retain overlapping enum and object domains.
+        const branches = nonNull.map(item => typeToOpenApiSchema(item, context));
+        return { anyOf: [...branches, ...(nullable ? [{ type: 'null' }] : [])] };
     }
 
     const taggedUnion = nullable ? undefined : findTaggedObjectUnion(nonNull);
@@ -621,9 +657,6 @@ function schemaForEnum(values: unknown[]): OpenApiSchemaObject {
 }
 
 function schemaForNamedAlias(type: Type, context: OpenApiSchemaContext): OpenApiSchemaObject | OpenApiReferenceObject | undefined {
-    const typeName = (type as Type & { typeName?: string }).typeName;
-    if (typeName === 'FileUpload') return schemaForFileUpload(type);
-
     const componentName = getNamedAliasComponentName(type);
     if (!componentName) return undefined;
     return schemaForNamedAliasComponent(componentName, type, context);
@@ -661,11 +694,7 @@ function schemaForNamedAliasComponent(baseName: string, type: Type, context: Ope
 }
 
 function getNamedAliasComponentName(type: Type): string | undefined {
-    if (!isNamedAliasComponentType(type)) return undefined;
-    if (type.kind === ReflectionKind.enum) {
-        const inline = type.annotations?.['openapi:inline'];
-        if (inline?.kind === ReflectionKind.literal && inline.literal === true) return undefined;
-    }
+    if (isInlineOpenApiType(type) || !isNamedAliasComponentType(type)) return undefined;
 
     const rawName = getWrappedOpenApiName(type) ?? (type as Type & { typeName?: string }).typeName;
     if (rawName && isIntrinsicTypeName(rawName)) return undefined;
@@ -774,7 +803,7 @@ function mergeOpenApiIntersectionProperties(type: Extract<Type, { kind: Reflecti
         const unwrapped = unwrapOpenApiType(item);
         if (isMarkerType(unwrapped)) return;
         if (unwrapped.kind === ReflectionKind.intersection) {
-            for (const child of unwrapped.types) collect(child);
+            for (const child of unwrapped.types) collect(wrapOpenApiType(child, unwrapped, undefined));
             return;
         }
         for (const property of listOpenApiTypeProperties(unwrapped)) addProperty(property);
@@ -829,7 +858,7 @@ function flattenUnionTypes(type: Type): Type[] {
 function flattenNestedUnionType(type: Type): Type[] {
     // Anonymous nested unions can be flattened, but named aliases must remain
     // visible so their branches are emitted behind a component reference.
-    if (type.kind !== ReflectionKind.union || getNamedAliasComponentName(type)) return [type];
+    if (type.kind !== ReflectionKind.union || isInlineOpenApiType(type) || getNamedAliasComponentName(type)) return [type];
     return type.types.flatMap(flattenNestedUnionType);
 }
 
@@ -1196,12 +1225,15 @@ function getWrappedOpenApiName(type: Type): string | undefined {
     return (type as Type & { openApiName?: string }).openApiName ?? getOpenApiName(type);
 }
 
-function wrapOpenApiTypeName(type: Type, openApiName: string | undefined): Type {
+function wrapOpenApiType(type: Type, source: Type, openApiName: string | undefined): Type {
+    if (isInlineOpenApiType(type)) return type;
+    if (isInlineOpenApiType(source)) return { ...type, openApiInline: true };
     if (!openApiName) return type;
     return { ...type, openApiName, typeName: openApiName } as unknown as Type;
 }
 
 function getTypeAnnotation(type: Type, ...names: string[]): Type | undefined {
+    if (isInlineOpenApiType(type) && names.includes('openapi:name')) return undefined;
     for (const name of names) {
         const direct = type.annotations?.[name];
         if (direct) return direct;
@@ -1246,7 +1278,7 @@ function isHttpMarkerType(type: Type): boolean {
 }
 
 function isOpenApiNameMarkerType(type: Type): boolean {
-    return !!typeAnnotation.getType(type, 'openapi:name');
+    return !isInlineOpenApiType(type) && !!typeAnnotation.getType(type, 'openapi:name');
 }
 
 function httpAnnotationName(typeName: string | undefined): string | undefined {
