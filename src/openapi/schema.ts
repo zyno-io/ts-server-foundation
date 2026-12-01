@@ -1057,10 +1057,7 @@ function typeSignature(type: Type, seen: Set<Type>): string {
         case ReflectionKind.literal:
             return `literal:${String(unwrapped.literal)}`;
         case ReflectionKind.enum:
-            return `enum:${unwrapped.values
-                .map(value => String(value))
-                .sort()
-                .join('|')}`;
+            return `enum:${JSON.stringify(unwrapped.values.map(value => JSON.stringify([typeof value, String(value)])).sort())}`;
         case ReflectionKind.string:
         case ReflectionKind.templateLiteral:
         case ReflectionKind.number:

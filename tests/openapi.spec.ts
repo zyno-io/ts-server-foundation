@@ -2064,6 +2064,23 @@ describe('openapi', () => {
         }
     });
 
+    it('distinguishes same-name enum components by value type and boundaries', () => {
+        const context = createOpenApiSchemaContext();
+        const enumSchema = (typeName: string, values: Array<string | number>) =>
+            typeToOpenApiSchema({ kind: ReflectionKind.enum, typeName, values }, context);
+
+        assert.deepStrictEqual(enumSchema('Tier', [1]), { $ref: '#/components/schemas/Tier' });
+        assert.deepStrictEqual(enumSchema('Tier', ['1']), { $ref: '#/components/schemas/Tier_2' });
+        assert.deepStrictEqual(context.schemas.Tier, { enum: [1], type: 'number' });
+        assert.deepStrictEqual(context.schemas.Tier_2, { enum: ['1'], type: 'string' });
+
+        assert.deepStrictEqual(enumSchema('PipeValues', ['a|b']), { $ref: '#/components/schemas/PipeValues' });
+        assert.deepStrictEqual(enumSchema('PipeValues', ['a', 'b']), { $ref: '#/components/schemas/PipeValues_2' });
+        assert.deepStrictEqual(enumSchema('PipeValues', ['b', 'a']), { $ref: '#/components/schemas/PipeValues_2' });
+        assert.deepStrictEqual(context.schemas.PipeValues, { enum: ['a|b'], type: 'string' });
+        assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['a', 'b'], type: 'string' });
+    });
+
     it('documents numeric enums and number literal unions as numbers', () => {
         enum OpenApiNumericLevel {
             Low = 1,
