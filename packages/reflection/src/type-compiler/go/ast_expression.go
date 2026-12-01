@@ -16,6 +16,7 @@ const (
 	runtimeImportPlaceholderName    = "__tsf_runtime_import__"
 	runtimeNamespacePlaceholderName = "__tsf_runtime_namespace__"
 	runtimeAliasPlaceholderName     = "__tsf_runtime_alias__"
+	indexedDatePlaceholderName      = "__tsf_indexed_date__"
 )
 
 type expressionTemplate struct {
@@ -72,6 +73,8 @@ func validateRuntimePlaceholders(node *shimast.Node) error {
 					expected = 2
 				case runtimeAliasPlaceholderName:
 					expected = 3
+				case indexedDatePlaceholderName:
+					expected = 0
 				}
 				if expected >= 0 {
 					if call.Arguments == nil || len(call.Arguments.Nodes) != expected {
@@ -128,6 +131,8 @@ func materializeRuntimePlaceholder(node *shimast.Node, imports *astImportRegistr
 	}
 	args := call.Arguments.Nodes
 	switch call.Expression.Text() {
+	case indexedDatePlaceholderName:
+		return imports.indexedDate()
 	case runtimeNamespacePlaceholderName:
 		if len(args) == 2 && shimast.IsStringLiteral(args[0]) && shimast.IsStringLiteral(args[1]) {
 			return imports.namespace(args[0].Text(), args[1].Text())
@@ -172,7 +177,7 @@ func containsRuntimePlaceholder(node *shimast.Node) bool {
 		}
 		if current.Kind == shimast.KindIdentifier {
 			name := current.Text()
-			if name == runtimeImportPlaceholderName || name == runtimeNamespacePlaceholderName || name == runtimeAliasPlaceholderName {
+			if name == runtimeImportPlaceholderName || name == runtimeNamespacePlaceholderName || name == runtimeAliasPlaceholderName || name == indexedDatePlaceholderName {
 				found = true
 				return
 			}

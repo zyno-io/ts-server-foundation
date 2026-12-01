@@ -10,6 +10,7 @@ import (
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimchecker "github.com/microsoft/typescript-go/shim/checker"
+	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
 
 	"github.com/samchon/ttsc/packages/ttsc/driver"
 )
@@ -25,6 +26,7 @@ type registry struct {
 	fileOrder     []*fileInfo
 	byPath        map[string]*fileInfo
 	checker       *shimchecker.Checker
+	program       *shimcompiler.Program
 	typiaCache    map[typiaCacheKey]string
 	typiaFailures map[*shimchecker.Type]bool
 	// aliasMetadataInProgress marks aliases whose metadata precomputeAliasMetadata is computing.
@@ -169,11 +171,14 @@ type callInfo struct {
 }
 
 type typeContext struct {
-	seen       map[string]bool
-	interfaces map[string]bool
-	typeParams map[string]bool
-	depth      int
-	pos        int
+	seen                 map[string]bool
+	interfaces           map[string]bool
+	typeParams           map[string]bool
+	propertyLookups      map[propertyLookup]bool
+	indexedAccessNodes   *shimast.Node
+	resolveIndexedAccess bool
+	depth                int
+	pos                  int
 }
 
 type hostOptions struct {

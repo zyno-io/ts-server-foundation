@@ -21,14 +21,53 @@ type astOptionalModuleLoader struct {
 }
 
 type astImportRegistry struct {
-	ec           *shimprinter.EmitContext
-	sourceFile   *shimast.SourceFile
-	commonJS     bool
-	assets       map[string]*astImportAsset
-	order        []string
-	loaders      map[string]*astOptionalModuleLoader
-	loaderOrder  []string
-	loaderPrefix string
+	ec                  *shimprinter.EmitContext
+	sourceFile          *shimast.SourceFile
+	commonJS            bool
+	assets              map[string]*astImportAsset
+	order               []string
+	loaders             map[string]*astOptionalModuleLoader
+	loaderOrder         []string
+	loaderPrefix        string
+	indexedDateTemplate *shimast.Node
+}
+
+// Indexed-access metadata can be reused by a different module from the one
+// declaring the type. Check the module that will actually hold the thunk.
+func (registry *astImportRegistry) indexedDate() *shimast.Node {
+	if registry.indexedDateTemplate == nil {
+		expr := `{kind: 2, typeName: "Date"}`
+		if registry.sourceFile != nil && !hasGlobalThisBinding(registry.sourceFile.AsNode()) {
+			expr = `{kind: 16, typeName: "Date", classType: () => globalThis.Date}`
+		}
+		template, err := parseExpressionTemplate(expr)
+		if err != nil {
+			panic(err)
+		}
+		registry.indexedDateTemplate = template.parsed
+	}
+	return registry.ec.Factory.DeepCloneNode(registry.indexedDateTemplate)
+}
+
+func hasGlobalThisBinding(root *shimast.Node) bool {
+	nodes := []*shimast.Node{root}
+	for len(nodes) > 0 {
+		node := nodes[len(nodes)-1]
+		nodes = nodes[:len(nodes)-1]
+		if node.Locals()["globalThis"] != nil {
+			return true
+		}
+		if node.Kind == shimast.KindFunctionExpression || node.Kind == shimast.KindClassExpression {
+			if name := node.Name(); name != nil && name.Text() == "globalThis" {
+				return true
+			}
+		}
+		node.ForEachChild(func(child *shimast.Node) bool {
+			nodes = append(nodes, child)
+			return false
+		})
+	}
+	return false
 }
 
 func newAstImportRegistry(ec *shimprinter.EmitContext, sourceFile *shimast.SourceFile, commonJS bool) *astImportRegistry {

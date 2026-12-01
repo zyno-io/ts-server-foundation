@@ -82,12 +82,17 @@ func typeExprForNodePreferred(info *fileInfo, reg *registry, raw string, node *s
 }
 
 func internalTypeExprForNode(info *fileInfo, reg *registry, raw string, node *shimast.Node, pos int) string {
-	return internalTypeExprForNodeCtx(info, reg, raw, node, &typeContext{seen: map[string]bool{}, pos: pos})
+	return internalTypeExprForNodeCtx(info, reg, raw, node, &typeContext{seen: map[string]bool{}, pos: pos, resolveIndexedAccess: true})
 }
 
 func internalTypeExprForNodeCtx(info *fileInfo, reg *registry, raw string, node *shimast.Node, ctx *typeContext) string {
 	if ctx == nil {
 		ctx = &typeContext{seen: map[string]bool{}}
+	}
+	if ctx.resolveIndexedAccess {
+		previous := ctx.indexedAccessNodes
+		ctx.indexedAccessNodes = node
+		defer func() { ctx.indexedAccessNodes = previous }()
 	}
 	if node == nil {
 		return typeExprCtx(info, reg, raw, ctx)
@@ -733,14 +738,23 @@ func preferredWrapperTypeExprForNode(info *fileInfo, reg *registry, raw string, 
 		// typia-preferred text path.
 		var elementNode *shimast.Node
 		if node != nil && node.Kind == shimast.KindArrayType {
-			if element := node.AsArrayTypeNode().ElementType; element != nil && element.Kind == shimast.KindTypeLiteral {
-				elementNode = element
-			}
+			elementNode = node.AsArrayTypeNode().ElementType
 		}
-		if elementNode != nil {
+		if elementNode != nil && elementNode.Kind == shimast.KindTypeLiteral {
 			return "{kind: 14, type: " + internalTypeExprForNode(info, reg, element, elementNode, pos) + "}", true
 		}
-		return "{kind: 14, type: " + typeExprForNodePreferred(info, reg, element, nil, pos, true) + "}", true
+		value := typeExprForNodePreferred(info, reg, element, nil, pos, true)
+		if elementNode != nil && strings.Contains(value, "{kind: 2, typeName: ") && sourceTypeContainsIndexedAccessSyntax(element, map[string]bool{}) {
+			// Preserve the preferred encoder's choice. Give its text path the
+			// original element annotation only if it produced this metadata.
+			ctx := &typeContext{seen: map[string]bool{}, pos: pos}
+			if value == typeExprCtx(info, reg, element, ctx) {
+				ctx.resolveIndexedAccess = true
+				ctx.indexedAccessNodes = elementNode
+				value = typeExprCtx(info, reg, element, ctx)
+			}
+		}
+		return "{kind: 14, type: " + value + "}", true
 	}
 	name, args, ok := generic(raw)
 	if !ok {
@@ -1853,7 +1867,8 @@ func documentedPropertyOverrideExpr(info *fileInfo, reg *registry, typiaExpr str
 	if !ok {
 		return override
 	}
-	if nodeExpr := internalTypeExprForNode(info, reg, memberRaw, member, state.pos); withoutJsDocFields(nodeExpr) == bare {
+	ctx := &typeContext{seen: map[string]bool{}, pos: state.pos}
+	if nodeExpr := internalTypeExprForNodeCtx(info, reg, memberRaw, member, ctx); withoutJsDocFields(nodeExpr) == bare {
 		return nodeExpr
 	}
 	return override
@@ -1934,17 +1949,17 @@ func typiaNamedObjectInternalOverrideExpr(info *fileInfo, reg *registry, name st
 	if !isIdentifierName(name) {
 		return "", false
 	}
-	internalExpr := typeExprCtx(info, reg, name, &typeContext{seen: map[string]bool{}, pos: pos})
 	if decl, owner, _, ok := resolveInterfaceDeclRefAt(info, reg, name, pos); ok {
 		if sourcePropertiesNeedInternalObjectMetadata(owner, reg, interfaceFullProperties(owner, reg, decl, map[string]bool{}), pos) {
-			return internalExpr, true
+			return internalTypeExprForNode(info, reg, name, nil, pos), true
 		}
 	}
 	if alias, owner, _, ok := resolveAliasRef(info, reg, name); ok && len(alias.params) == 0 {
 		if sourceObjectTextNeedsInternalObjectMetadata(owner, reg, alias.body, pos) {
-			return internalExpr, true
+			return internalTypeExprForNode(info, reg, name, nil, pos), true
 		}
 	}
+	internalExpr := typeExprCtx(info, reg, name, &typeContext{seen: map[string]bool{}, pos: pos})
 	if isResolvedInternalNamedObjectExpr(internalExpr, name) && internalObjectExprCarriesSourceMetadata(internalExpr) {
 		return internalExpr, true
 	}

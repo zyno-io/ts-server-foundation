@@ -20,6 +20,7 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 		files:                map[string]*fileInfo{},
 		byPath:               map[string]*fileInfo{},
 		checker:              prog.Checker,
+		program:              prog.TSProgram,
 		typiaCache:           map[typiaCacheKey]string{},
 		typiaFailures:        map[*shimchecker.Type]bool{},
 		classes:              map[string]*classInfo{},
