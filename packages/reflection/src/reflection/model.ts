@@ -33,6 +33,8 @@ export interface TypeBase<K extends ReflectionKind = ReflectionKind> {
     typeName?: string;
     /** Describes this projection inline in OpenAPI without allocating component names. */
     openApiInline?: boolean;
+    /** The unresolved indexed access name used for legacy OpenAPI component allocation. */
+    openApiLegacyTypeName?: string;
     /** JSDoc description: the summary paragraph, then any further paragraphs separated by a blank line. */
     description?: string;
     /** Text of a JSDoc `@deprecated` tag; an empty string when the tag has no text. */

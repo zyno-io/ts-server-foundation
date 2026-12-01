@@ -157,8 +157,8 @@ export class ReflectionProperty {
         return this.metadata.autoIncrement === true;
     }
 
-    isOptional(): boolean {
-        return this.metadata.optional === true || allowsUndefined(this.type);
+    isOptional(type: Type = this.type): boolean {
+        return this.metadata.optional === true || allowsUndefined(type);
     }
 
     isNullable(): boolean {

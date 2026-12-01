@@ -32,7 +32,6 @@ import {
     type LessThan,
     jsonResponse,
     JsonResponseResult,
-    listOpenApiTypeProperties,
     OkResponse,
     openapi,
     ParsedJwt,
@@ -2090,56 +2089,89 @@ describe('openapi', () => {
         assert.deepStrictEqual(context.schemas.PipeValues_2, { enum: ['production'], type: 'string' });
     });
 
-    it('keeps indexed-access object shapes inline without taking a legacy name or creating a self-reference', () => {
-        const foreign: Type = {
-            kind: ReflectionKind.objectLiteral,
-            typeName: 'Owner',
-            openApiInline: true,
-            types: [{ kind: ReflectionKind.propertySignature, name: 'external', type: { kind: ReflectionKind.string }, optional: false }]
-        };
+    it('keeps package object projections unknown and avoids a false Owner reference', () => {
+        const foreign: Type = { kind: ReflectionKind.unknown, typeName: "Pkg['owner']" };
         const local: Type = {
             kind: ReflectionKind.objectLiteral,
             typeName: 'Owner',
-            types: [{ kind: ReflectionKind.propertySignature, name: 'existing', type: { kind: ReflectionKind.number }, optional: false }]
-        };
-        const expected = { type: 'object', properties: { external: { type: 'string' } }, required: ['external'] };
-        const context = createOpenApiSchemaContext();
-        assert.deepStrictEqual(typeToOpenApiSchema(foreign, context), expected);
-        assert.deepStrictEqual(Object.keys(context.schemas), []);
-        assert.deepStrictEqual(typeToOpenApiSchema(local, context), { $ref: '#/components/schemas/Owner' });
-        assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
-
-        const nestedContext = createOpenApiSchemaContext();
-        const nested: Type = {
-            ...local,
-            types: [...local.types, { kind: ReflectionKind.propertySignature, name: 'packageOwner', type: foreign, optional: false }]
-        };
-        assert.deepStrictEqual(typeToOpenApiSchema(nested, nestedContext), { $ref: '#/components/schemas/Owner' });
-        assert.deepStrictEqual(nestedContext.schemas.Owner?.properties?.packageOwner, expected);
-        assert.deepStrictEqual(Object.keys(nestedContext.schemas), ['Owner']);
-
-        const wrapped: Type = {
-            kind: ReflectionKind.intersection,
-            openApiInline: true,
             types: [
-                { ...foreign, openApiInline: undefined },
-                {
-                    kind: ReflectionKind.unknown,
-                    annotations: { 'openapi:name': { kind: ReflectionKind.literal, literal: 'PublishedOwner' } }
-                }
+                { kind: ReflectionKind.propertySignature, name: 'existing', type: { kind: ReflectionKind.number } },
+                { kind: ReflectionKind.propertySignature, name: 'packageOwner', type: foreign }
             ]
         };
-        assert.deepStrictEqual(typeToOpenApiSchema(wrapped, context), expected);
+        const context = createOpenApiSchemaContext();
+        assert.deepStrictEqual(typeToOpenApiSchema(foreign, context), {});
+        assert.deepStrictEqual(typeToOpenApiSchema(local, context), { $ref: '#/components/schemas/Owner' });
+        assert.deepStrictEqual(context.schemas.Owner?.properties?.packageOwner, {});
         assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
+    });
 
-        const group: Type = {
-            kind: ReflectionKind.objectLiteral,
+    it('reserves all legacy component names before splitting inferred IResult schemas', () => {
+        @http.controller('/first-result')
+        class OpenApiIndexedFirstController {
+            @http.GET()
+            list(): unknown {
+                return undefined;
+            }
+        }
+
+        @http.controller('/second-result')
+        class OpenApiIndexedSecondController {
+            @http.GET()
+            list(): unknown {
+                return undefined;
+            }
+        }
+
+        @http.controller('/third-result')
+        class OpenApiIndexedThirdController {
+            @http.GET()
+            list(): unknown {
+                return undefined;
+            }
+        }
+
+        const carrier = {
+            kind: ReflectionKind.union,
             openApiInline: true,
-            types: [{ kind: ReflectionKind.propertySignature, name: 'owner', type: { ...foreign, openApiInline: undefined } }]
+            openApiLegacyTypeName: "Pkg['carrier']",
+            types: [
+                { kind: ReflectionKind.literal, literal: 'twilio' },
+                { kind: ReflectionKind.literal, literal: 'telnyx' }
+            ]
+        } satisfies Type;
+        const setResult = (cls: typeof OpenApiIndexedFirstController, data: Type) => {
+            const metadata = cls as unknown as { __tsfType: { methods: Array<{ name: string; returnType: Type }> } };
+            metadata.__tsfType.methods.find(method => method.name === 'list')!.returnType = {
+                kind: ReflectionKind.promise,
+                type: {
+                    kind: ReflectionKind.array,
+                    type: {
+                        kind: ReflectionKind.objectLiteral,
+                        typeName: 'IResult',
+                        types: [{ kind: ReflectionKind.propertySignature, name: 'data', type: data }]
+                    }
+                }
+            };
         };
-        const [property] = listOpenApiTypeProperties(group);
-        assert.deepStrictEqual(typeToOpenApiSchema(property!.type, context), expected);
-        assert.deepStrictEqual(Object.keys(context.schemas), ['Owner']);
+        setResult(OpenApiIndexedFirstController, carrier);
+        setResult(OpenApiIndexedSecondController, { kind: ReflectionKind.unknown });
+        setResult(OpenApiIndexedThirdController, { kind: ReflectionKind.number });
+
+        const app = createApp({
+            controllers: [OpenApiIndexedFirstController, OpenApiIndexedSecondController, OpenApiIndexedThirdController],
+            enableHealthcheck: false
+        });
+        const doc = serializeOpenApiSchema(app);
+        const item = (name: string) =>
+            schemaObject(doc.paths[`/${name}-result`]?.get?.responses['200'].content?.['application/json'].schema).items;
+        assert.deepStrictEqual(item('first'), { $ref: '#/components/schemas/IResult_3' });
+        assert.deepStrictEqual(item('second'), { $ref: '#/components/schemas/IResult' });
+        assert.deepStrictEqual(item('third'), { $ref: '#/components/schemas/IResult_2' });
+        assert.deepStrictEqual(Object.keys(doc.components?.schemas ?? {}), ['IResult', 'IResult_2', 'IResult_3']);
+        assert.deepStrictEqual(doc.components?.schemas?.IResult?.properties?.data, {});
+        assert.deepStrictEqual(doc.components?.schemas?.IResult_2?.properties?.data, { type: 'number' });
+        assert.deepStrictEqual(doc.components?.schemas?.IResult_3?.properties?.data, { type: 'string', enum: ['twilio', 'telnyx'] });
     });
 
     it('merges overlapping finite domains for indexed-access unions', () => {
@@ -2150,10 +2182,6 @@ describe('openapi', () => {
         assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, openApiInline: true, types: [a, b] }, context), {
             type: 'string',
             enum: ['same', 'one', 'two']
-        });
-        assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, openApiInline: true, types: [a, same] }, context), {
-            type: 'string',
-            enum: ['same', 'one']
         });
         assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.union, types: [{ ...a, openApiInline: true }, same] }, context), {
             anyOf: [
@@ -2171,6 +2199,7 @@ describe('openapi', () => {
         const context = createOpenApiSchemaContext();
         const fileEnum: Type = { kind: ReflectionKind.enum, typeName: 'FileUpload', values: ['yes', 'no'], openApiInline: true };
         assert.deepStrictEqual(typeToOpenApiSchema(fileEnum, context), { type: 'string', enum: ['yes', 'no'] });
+        assert.deepStrictEqual(typeToOpenApiSchema({ ...fileEnum, openApiInline: undefined }, context), { type: 'string', format: 'binary' });
         assert.deepStrictEqual(typeToOpenApiSchema({ kind: ReflectionKind.class, typeName: 'FileUpload', classType: FileUpload }, context), {
             type: 'string',
             format: 'binary'

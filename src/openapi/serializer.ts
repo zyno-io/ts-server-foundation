@@ -20,6 +20,7 @@ import {
     describeOpenApiDeprecation,
     type OpenApiDocFields,
     listOpenApiTypeProperties,
+    prepareOpenApiSchemas,
     typeHasOpenApiFileUpload,
     typeRequiresOpenApiFileUpload,
     typeToOpenApiSchema,
@@ -62,7 +63,6 @@ interface ApiResponseMetadata {
 
 export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: SerializeOpenApiOptions = {}): OpenApiDocument {
     const packageJson = getPackageJson();
-    const schemaContext = createOpenApiSchemaContext({ unlistedExtension: options.unlistedExtension ?? app.openapiUnlistedExtension });
     const document: OpenApiDocument = {
         openapi: '3.1.0',
         jsonSchemaDialect: 'https://spec.openapis.org/oas/3.1/dialect/base',
@@ -92,6 +92,15 @@ export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: Ser
             !isOpenApiIgnored(route.controllerClass, route.propertyKey) &&
             toOpenApiMethod(route.method)
     );
+    const { schemas, result: routeSchemas } = prepareOpenApiSchemas(
+        { unlistedExtension: options.unlistedExtension ?? app.openapiUnlistedExtension },
+        context =>
+            routes.map(route => ({
+                parameters: buildParameters(route, context),
+                requestBody: buildRequestBody(route, context),
+                responses: buildResponses(route, context)
+            }))
+    );
     const handlerRoutes = new Map<HttpRoutePlan['controllerClass'], Map<string | symbol, Map<string, number>>>();
     for (const route of routes) {
         const methods = handlerRoutes.get(route.controllerClass) ?? new Map();
@@ -100,7 +109,7 @@ export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: Ser
         methods.set(route.propertyKey, verbs);
         verbs.set(route.method, (verbs.get(route.method) ?? 0) + 1);
     }
-    for (const route of routes) {
+    for (const [index, route] of routes.entries()) {
         const method = toOpenApiMethod(route.method);
         if (!method) continue;
         const path = toOpenApiPath(route.path);
@@ -112,7 +121,7 @@ export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: Ser
                 : '';
         const { operation, explicitOperationId, defaultOperationId } = buildOperation(
             route,
-            schemaContext,
+            routeSchemas[index]!,
             contributors,
             addSecuritySchemes,
             idSuffix
@@ -133,9 +142,9 @@ export function serializeOpenApiSchema(app: OpenApiSerializableApp, options: Ser
     const tags = [...controllerTags].filter(([, description]) => description).map(([name, description]) => ({ name, description }));
     if (tags.length) document.tags = tags;
 
-    if (Object.keys(schemaContext.schemas).length) {
+    if (Object.keys(schemas).length) {
         document.components ??= {};
-        document.components.schemas = schemaContext.schemas;
+        document.components.schemas = schemas;
     }
 
     const bearer = {
@@ -216,20 +225,19 @@ interface BuiltOperation {
  */
 function buildOperation(
     route: HttpRoutePlan,
-    schemaContext: ReturnType<typeof createOpenApiSchemaContext>,
+    schemas: { parameters: OpenApiParameter[]; requestBody: OpenApiRequestBody | undefined; responses: Record<string, OpenApiResponse> },
     contributors: readonly OpenApiContributor[],
     addSecuritySchemes: (schemes: Record<string, unknown> | undefined) => void,
     idSuffix: string
 ): BuiltOperation {
-    const parameters = buildParameters(route, schemaContext);
-    const requestBody = buildRequestBody(route, schemaContext);
+    const { parameters, requestBody, responses } = schemas;
     const tagName = getControllerTagName(route.controllerClass);
     const baseOperationId = getOperationId(route, tagName);
     const defaultOperationId = baseOperationId + idSuffix;
     const operation: OpenApiOperation = {
         operationId: baseOperationId,
         tags: [tagName],
-        responses: buildResponses(route, schemaContext)
+        responses
     };
 
     const summary = getRouteDescription(route);
@@ -368,7 +376,7 @@ function expandObjectParameters(
     parameter: Extract<HttpRouteParameterPlan, { type: Type; name: string }>,
     schemaContext: ReturnType<typeof createOpenApiSchemaContext>
 ): OpenApiParameter[] {
-    const properties = listOpenApiTypeProperties(parameter.type);
+    const properties = listOpenApiTypeProperties(parameter.type, schemaContext);
     if (!properties.length) return [buildOpenApiParameter(location, parameter, schemaContext)];
     typeToOpenApiSchema(parameter.type, schemaContext);
     return properties.map(property =>
@@ -462,7 +470,7 @@ function schemaForJsonBodyWithoutFileUploads(type: Type, schemaContext: ReturnTy
     const schema: OpenApiSchemaObject = { type: 'object', properties: {} };
     const required: string[] = [];
 
-    for (const property of listOpenApiTypeProperties(type)) {
+    for (const property of listOpenApiTypeProperties(type, schemaContext)) {
         if (typeHasOpenApiFileUpload(property.type)) continue;
         schema.properties![property.name] = applyOpenApiDocFields(
             typeToOpenApiSchema(property.type, schemaContext),
