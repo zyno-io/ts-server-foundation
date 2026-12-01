@@ -49,6 +49,65 @@ func indexedFallbackNode(info *fileInfo, reg *registry, ctx *typeContext, raw st
 	return match
 }
 
+func indexedPropertyTextExpr(info *fileInfo, reg *registry, owner *fileInfo, raw, property string, ctx *typeContext) string {
+	legacy := typeExprFromResolvedText(owner, reg, property, ctx)
+	if !strings.Contains(legacy, "{kind: 2, typeName: ") || !sourceTypeContainsIndexedAccessSyntax(property, map[string]bool{}) {
+		return legacy
+	}
+	node := indexedFallbackNode(info, reg, ctx, raw, shimast.KindIndexedAccessType)
+	if node == nil {
+		return legacy
+	}
+	sources := indexedValueSources(reg.checker, node, nil)
+	if len(sources) != 1 || sources[0] == nil || shimast.GetSourceFileOfNode(sources[0]) != owner.file || nodeText(owner.file, sources[0]) != property {
+		return legacy
+	}
+	previous := ctx.indexedAccessNodes
+	ctx.indexedAccessNodes = sources[0]
+	defer func() { ctx.indexedAccessNodes = previous }()
+	return typeExprCtx(owner, reg, property, ctx)
+}
+
+// A fixed tuple of type parameters has one unambiguous argument node per
+// element, even when two arguments have identical spelling.
+func indexedTupleAliasExpr(info *fileInfo, reg *registry, owner *fileInfo, alias aliasInfo, raw, expanded, legacy string, ctx *typeContext) (string, bool) {
+	if alias.typeNode == nil || alias.typeNode.Kind != shimast.KindTupleType ||
+		!strings.HasPrefix(expanded, "[") || !strings.HasSuffix(expanded, "]") || !strings.Contains(legacy, "{kind: 2, typeName: ") {
+		return "", false
+	}
+	node := indexedFallbackNode(info, reg, ctx, raw, shimast.KindTypeReference)
+	if node == nil || indexedAliasBody(reg.checker, node) != alias.typeNode {
+		return "", false
+	}
+	args := node.TypeArguments()
+	elements := alias.typeNode.AsTupleTypeNode().Elements.Nodes
+	items := splitTop(strings.TrimSpace(expanded[1:len(expanded)-1]), ",")
+	if len(items) != len(elements) {
+		return "", false
+	}
+	original := make([]string, len(items))
+	rendered := make([]string, len(items))
+	for i, element := range elements {
+		index := slices.Index(alias.params, nodeText(owner.file, element))
+		if index < 0 || index >= len(args) || !sameTypeText(items[i], nodeText(info.file, args[index])) {
+			return "", false
+		}
+		value := typeExprFromResolvedText(owner, reg, items[i], ctx)
+		original[i] = "{type: " + value + "}"
+		if access := args[index]; access.Kind == shimast.KindIndexedAccessType && isUnresolvedInternalTypeExpr(value, items[i]) {
+			if checked, ok := checkerIndexedAccessExpr(reg, access, access); ok {
+				value = checked
+			}
+		}
+		rendered[i] = "{type: " + value + "}"
+	}
+	wrap := func(items []string) string { return "{kind: 15, types: [" + strings.Join(items, ", ") + "]}" }
+	if wrap(original) != legacy {
+		return "", false
+	}
+	return wrap(rendered), true
+}
+
 func nonNullableIndexedAccessExpr(info *fileInfo, reg *registry, owner *fileInfo, source, raw string, ctx *typeContext) string {
 	inner := nonNullableTypeText(source)
 	node := indexedFallbackNode(info, reg, ctx, raw, shimast.KindTypeReference)
@@ -110,9 +169,32 @@ func checkerIndexedAccessExpr(reg *registry, node, access *shimast.Node) (string
 	if (objectType.IsTypeParameter() || keyType.IsTypeParameter()) && typ.Flags()&shimchecker.TypeFlagsLiteral == 0 {
 		return "", false
 	}
-	renderer := indexedTypeRenderer{checker: checker, reg: reg, seen: map[*shimchecker.Type]bool{}}
-	value := renderer.render(typ, indexedValueSources(checker, access, nil))
-	return value, value != "{kind: 2}"
+	sources := indexedValueSources(checker, access, nil)
+	key, cacheable := indexedKey(typ, sources)
+	if cacheable {
+		if value, found := reg.indexedAccessResults[key]; found {
+			return value, value != ""
+		}
+	}
+	renderer := indexedTypeRenderer{
+		checker: checker,
+		reg:     reg,
+		seen:    map[*shimchecker.Type]bool{},
+		memo:    map[indexedRenderKey]indexedRenderResult{},
+	}
+	value := renderer.render(typ, sources)
+	if renderer.failed || value == "{kind: 2}" {
+		value = ""
+	} else if renderer.needsDate && value != indexedDatePlaceholderName+"()" {
+		value = strings.TrimSuffix(value, "}") + ", " + indexedDateGuardName + ": " + indexedDatePlaceholderName + "()}"
+	}
+	if cacheable {
+		if reg.indexedAccessResults == nil {
+			reg.indexedAccessResults = map[indexedRenderKey]string{}
+		}
+		reg.indexedAccessResults[key] = value
+	}
+	return value, value != ""
 }
 
 func indexedErrorType(typ *shimchecker.Type) bool {
@@ -123,7 +205,7 @@ func indexedErrorType(typ *shimchecker.Type) bool {
 // including generic substitutions and optionality, come from the checker.
 func indexedSourceType(checker *shimchecker.Checker, node *shimast.Node, accept func(*shimast.Node) bool) *shimast.Node {
 	seen := map[*shimast.Node]bool{}
-	for node != nil && !seen[node] && len(seen) < 80 {
+	for node != nil && !seen[node] {
 		seen[node] = true
 		if accept(node) {
 			return node
@@ -230,27 +312,87 @@ func indexedPropertyDeclaration(prop *shimast.Symbol) *shimast.Node {
 }
 
 type indexedTypeRenderer struct {
-	checker *shimchecker.Checker
-	reg     *registry
-	seen    map[*shimchecker.Type]bool
-	visits  int
+	checker   *shimchecker.Checker
+	reg       *registry
+	seen      map[*shimchecker.Type]bool
+	memo      map[indexedRenderKey]indexedRenderResult
+	visits    int
+	bytes     int
+	failed    bool
+	needsDate bool
+}
+
+const (
+	maxIndexedRenderNodes = 4096
+	maxIndexedRenderBytes = 256 * 1024
+)
+
+type indexedRenderKey struct {
+	typ    *shimchecker.Type
+	source *shimast.Node
+}
+
+type indexedRenderResult struct {
+	expr  string
+	nodes int
+}
+
+func indexedKey(typ *shimchecker.Type, sources []*shimast.Node) (indexedRenderKey, bool) {
+	switch len(sources) {
+	case 0:
+		return indexedRenderKey{typ: typ}, true
+	case 1:
+		return indexedRenderKey{typ: typ, source: sources[0]}, true
+	default:
+		return indexedRenderKey{}, false
+	}
+}
+
+func (r *indexedTypeRenderer) unsupported() string {
+	r.failed = true
+	return "{kind: 2}"
 }
 
 func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.Node) string {
-	const unknown = "{kind: 2}"
-	if typ == nil || indexedErrorType(typ) || r.visits >= 4096 || len(r.seen) >= 80 || r.seen[typ] {
-		return unknown
+	if r.failed || typ == nil || indexedErrorType(typ) || r.visits >= maxIndexedRenderNodes || len(r.seen) >= 80 || r.seen[typ] {
+		return r.unsupported()
 	}
+	key, cacheable := indexedKey(typ, sources)
+	if cacheable {
+		if entry, ok := r.memo[key]; ok {
+			r.visits += entry.nodes
+			r.bytes += len(entry.expr)
+			if r.visits > maxIndexedRenderNodes || r.bytes > maxIndexedRenderBytes {
+				return r.unsupported()
+			}
+			return entry.expr
+		}
+	}
+	before := r.visits
+	beforeBytes := r.bytes
 	r.visits++
 	r.seen[typ] = true
 	defer delete(r.seen, typ)
+	expr := r.renderType(typ, sources)
+	r.bytes = beforeBytes + len(expr)
+	if r.failed || r.bytes > maxIndexedRenderBytes {
+		return r.unsupported()
+	}
+	if cacheable {
+		r.memo[key] = indexedRenderResult{expr: expr, nodes: r.visits - before}
+	}
+	return expr
+}
 
+func (r *indexedTypeRenderer) renderType(typ *shimchecker.Type, sources []*shimast.Node) string {
 	flags := typ.Flags()
 	switch {
 	case flags&shimchecker.TypeFlagsNever != 0:
 		return "{kind: 0}"
 	case flags&shimchecker.TypeFlagsAny != 0:
 		return "{kind: 1}"
+	case flags&shimchecker.TypeFlagsUnknown != 0:
+		return "{kind: 2}"
 	case flags&shimchecker.TypeFlagsVoid != 0:
 		return "{kind: 3}"
 	case flags&shimchecker.TypeFlagsUndefined != 0:
@@ -261,8 +403,13 @@ func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.N
 		if expr, ok := r.enum(typ, sources); ok {
 			return expr
 		}
+		if symbol := typ.Symbol(); symbol != nil && symbol.Flags&shimast.SymbolFlagsEnum != 0 {
+			return r.unsupported()
+		}
 	}
 	switch {
+	case flags&shimchecker.TypeFlagsBigIntLiteral != 0:
+		return r.unsupported()
 	case flags&shimchecker.TypeFlagsLiteral != 0:
 		if value := typ.AsLiteralType().Value(); value != nil {
 			return "{kind: 10, literal: " + typiaLiteralExpr(value) + "}"
@@ -277,8 +424,6 @@ func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.N
 		return "{kind: 9}"
 	case flags&shimchecker.TypeFlagsNonPrimitive != 0:
 		return "{kind: 17}"
-	case flags&shimchecker.TypeFlagsTemplateLiteral != 0 || flags&shimchecker.TypeFlagsStringMapping != 0:
-		return "{kind: 23}"
 	case typ.IsUnion():
 		return r.composite(typ, sources, 12)
 	case typ.IsIntersection():
@@ -286,7 +431,7 @@ func (r *indexedTypeRenderer) render(typ *shimchecker.Type, sources []*shimast.N
 	case flags&shimchecker.TypeFlagsObject != 0:
 		return r.object(typ)
 	}
-	return unknown
+	return r.unsupported()
 }
 
 func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Node) (string, bool) {
@@ -324,11 +469,20 @@ func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Nod
 			values = append(values, typiaLiteralExpr(value))
 		}
 	}
-	return enumTypeExpr(enumInfo{values: values}, symbol.Name), len(values) > 0
+	if len(values) == 0 {
+		return "", false
+	}
+	expr := enumTypeExpr(enumInfo{values: values}, symbol.Name)
+	// The enum retains its reflection identity and coercion. Inline its schema
+	// so discovery order cannot displace an existing named OpenAPI component.
+	return strings.TrimSuffix(expr, "}") + `, annotations: {"openapi:inline": {kind: 10, literal: true}}}`, true
 }
 
 func (r *indexedTypeRenderer) composite(typ *shimchecker.Type, sources []*shimast.Node, kind int) string {
 	parts := typ.Types()
+	if kind == 12 {
+		parts = r.normalizeUnion(parts)
+	}
 	if kind == 12 && len(sources) > 0 {
 		ranks := map[*shimchecker.Type]int{}
 		seen := map[*shimast.Node]bool{}
@@ -374,6 +528,9 @@ func (r *indexedTypeRenderer) composite(typ *shimchecker.Type, sources []*shimas
 			seen[item] = true
 			items = append(items, item)
 		}
+		if r.failed {
+			return r.unsupported()
+		}
 	}
 	expr := indexedCompositeExpr(kind, items)
 	if len(shared) == 0 {
@@ -384,6 +541,58 @@ func (r *indexedTypeRenderer) composite(typ *shimchecker.Type, sources []*shimas
 		members = append(members, r.render(member, sources))
 	}
 	return indexedCompositeExpr(13, members)
+}
+
+// The checker flattens boolean and enums when another constituent such as
+// undefined is present. Restore their complete domains for runtime coercion.
+func (r *indexedTypeRenderer) normalizeUnion(parts []*shimchecker.Type) []*shimchecker.Type {
+	present := map[*shimchecker.Type]bool{}
+	for _, part := range parts {
+		present[part] = true
+	}
+	groups := map[*shimchecker.Type]*shimchecker.Type{}
+	considered := map[*shimast.Symbol]bool{}
+	addGroup := func(group *shimchecker.Type) {
+		if group == nil || !group.IsUnion() || len(group.Types()) < 2 {
+			return
+		}
+		for _, member := range group.Types() {
+			if !present[member] {
+				return
+			}
+		}
+		for _, member := range group.Types() {
+			groups[member] = group
+		}
+	}
+	for _, part := range parts {
+		if part.Flags()&shimchecker.TypeFlagsBooleanLiteral != 0 {
+			addGroup(r.checker.GetBooleanType())
+		}
+		if member := part.Symbol(); member != nil && member.Flags&shimast.SymbolFlagsEnumMember != 0 {
+			parent := member.Parent
+			if parent != nil && !considered[parent] {
+				considered[parent] = true
+				addGroup(r.checker.GetDeclaredTypeOfSymbol(parent))
+			}
+		}
+	}
+	if len(groups) == 0 {
+		return parts
+	}
+	normalized := make([]*shimchecker.Type, 0, len(parts))
+	emitted := map[*shimchecker.Type]bool{}
+	for _, part := range parts {
+		if group := groups[part]; group != nil {
+			if emitted[group] {
+				continue
+			}
+			emitted[group] = true
+			part = group
+		}
+		normalized = append(normalized, part)
+	}
+	return normalized
 }
 
 // The checker distributes intersections such as ('a' | 'b') & HasDefault.
@@ -458,6 +667,7 @@ func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
 				for _, decl := range symbol.Declarations {
 					file := shimast.GetSourceFileOfNode(decl)
 					if file != nil && r.reg.program.IsSourceFileDefaultLibrary(file.Path()) {
+						r.needsDate = true
 						return indexedDatePlaceholderName + "()"
 					}
 				}
@@ -470,10 +680,18 @@ func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
 		}
 	}
 	if typ.IsTupleType() {
+		for _, flags := range typ.TargetTupleType().ElementFlags() {
+			if flags != shimchecker.ElementFlagsRequired {
+				return r.unsupported()
+			}
+		}
 		args := shimchecker.Checker_getTypeArguments(r.checker, typ)
 		items := make([]string, 0, len(args))
 		for _, arg := range args {
 			items = append(items, "{type: "+r.render(arg, nil)+"}")
+			if r.failed {
+				return r.unsupported()
+			}
 		}
 		return "{kind: 15, types: [" + strings.Join(items, ", ") + "]}"
 	}
@@ -486,33 +704,36 @@ func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
 	if marker, ok := r.marker(typ); ok {
 		return marker
 	}
-	if r.checker.TypeHasCallOrConstructSignatures(typ) {
-		return "{kind: 2}"
+	if r.checker.TypeHasCallOrConstructSignatures(typ) || r.checker.GetPropertyOfType(typ, "toJSON") != nil {
+		return r.unsupported()
 	}
 
 	items := []string{"kind: 18"}
 	if symbol != nil && symbol.Flags&(shimast.SymbolFlagsInterface|shimast.SymbolFlagsClass) != 0 && isIdentifierName(symbol.Name) {
 		items = append(items, "typeName: "+quote(symbol.Name))
 	}
-	if index := r.checker.GetIndexInfoOfType(typ, r.checker.GetStringType()); index != nil {
+	for _, index := range r.checker.GetIndexInfosOfType(typ) {
+		if index.KeyType() != r.checker.GetStringType() {
+			return r.unsupported()
+		}
 		items = append(items, "index: "+r.render(index.ValueType(), nil))
 	}
 	props := []string{}
 	for _, prop := range r.checker.GetPropertiesOfType(typ) {
 		// The checker prefixes internal names for symbol keys and private fields
 		// with an invalid UTF-8 byte. They are not JSON property names.
-		if prop.Flags&(shimast.SymbolFlagsProperty|shimast.SymbolFlagsAccessor) == 0 || !utf8.ValidString(prop.Name) {
+		if !utf8.ValidString(prop.Name) || prop.Name == "__proto__" {
+			return r.unsupported()
+		}
+		if prop.Flags&(shimast.SymbolFlagsProperty|shimast.SymbolFlagsAccessor) == 0 {
 			continue
 		}
 		propType := r.checker.GetTypeOfSymbol(prop)
-		if propType != nil && r.checker.TypeHasCallOrConstructSignatures(propType) {
-			continue
-		}
 		entry := utilityProperty{name: prop.Name, optional: prop.Flags&shimast.SymbolFlagsOptional != 0}
 		var sources []*shimast.Node
 		if decl := indexedPropertyDeclaration(prop); decl != nil {
 			if decl.ModifierFlags()&(shimast.ModifierFlagsPrivate|shimast.ModifierFlagsProtected) != 0 {
-				continue
+				return r.unsupported()
 			}
 			if file := shimast.GetSourceFileOfNode(decl); file != nil {
 				entry.doc = jsDocForNode(file, decl)
@@ -520,6 +741,9 @@ func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
 			sources = []*shimast.Node{decl.Type()}
 		}
 		props = append(props, renderPropertySignature(entry, r.render(propType, sources)))
+		if r.failed {
+			return r.unsupported()
+		}
 	}
 	items = append(items, "types: ["+strings.Join(props, ", ")+"]")
 	return "{" + strings.Join(items, ", ") + "}"
@@ -527,17 +751,41 @@ func (r *indexedTypeRenderer) object(typ *shimchecker.Type) string {
 
 func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	if alias := typ.Alias(); alias != nil && isIndexedFoundationAlias(alias.Symbol()) {
-		switch alias.Symbol().Name {
+		name, args := alias.Symbol().Name, alias.TypeArguments()
+		switch name {
 		case "HasDefault":
 			return typeAnnotationMarker("HasDefault", "tsf:hasDefault", "{kind: 4}"), true
+		case "ApiName", "OnUpdate":
+			if len(args) == 1 && args[0].IsStringLiteral() {
+				annotation := "openapi:name"
+				if name == "OnUpdate" {
+					annotation = "tsf:onUpdate"
+				}
+				return typeAnnotationMarker(name, annotation, r.render(args[0], nil)), true
+			}
+			return r.unsupported(), true
+		case "MySQL", "DatabaseField", "TsfDatabaseFieldTag":
+			if len(args) == 1 {
+				annotation := "database:field"
+				if name == "MySQL" {
+					annotation = "database:mysql"
+				}
+				expr, _ := internalDatabaseTagMarkerExpr(annotation, r.databaseOptions(args[0]))
+				return expr, true
+			}
+			return r.unsupported(), true
 		case "TypeAnnotation":
-			args := alias.TypeArguments()
 			if len(args) == 2 && args[0].IsStringLiteral() {
-				name := args[0].AsLiteralType().Value()
-				if name, ok := name.(string); ok {
-					return typeAnnotationMarker("TypeAnnotation", name, r.render(args[1], nil)), true
+				annotation := args[0].AsLiteralType().Value()
+				if annotation, ok := annotation.(string); ok {
+					if annotation == "database:mysql" || annotation == "database:field" {
+						expr, _ := internalDatabaseTagMarkerExpr(annotation, r.databaseOptions(args[1]))
+						return expr, true
+					}
+					return typeAnnotationMarker(name, annotation, r.render(args[1], nil)), true
 				}
 			}
+			return r.unsupported(), true
 		}
 	}
 	// Typia tags encode their name and payload as properties of a literal type.
@@ -549,18 +797,67 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	tag = r.checker.GetNonNullableType(tag)
 	kind := shimchecker.Checker_getTypeOfPropertyOfType(r.checker, tag, "kind")
 	if kind == nil || !kind.IsStringLiteral() {
-		return "", false
+		return r.unsupported(), true
 	}
 	name, ok := kind.AsLiteralType().Value().(string)
 	if !ok {
-		return "", false
+		return r.unsupported(), true
 	}
-	var value any
-	if v := shimchecker.Checker_getTypeOfPropertyOfType(r.checker, tag, "value"); v != nil && v.Flags()&shimchecker.TypeFlagsLiteral != 0 {
-		value = v.AsLiteralType().Value()
+	value := shimchecker.Checker_getTypeOfPropertyOfType(r.checker, tag, "value")
+	if name == "database:mysql" || name == "database:field" {
+		payload := shimchecker.Checker_getTypeOfPropertyOfType(r.checker, tag, "schema")
+		if payload == nil {
+			payload = value
+		}
+		expr, _ := internalDatabaseTagMarkerExpr(name, r.databaseOptions(payload))
+		return expr, true
 	}
-	expr := typiaTagMarkerExpr(schemametadata.IMetadataTypeTag{Kind: name, Value: value})
-	return expr, expr != ""
+	if (strings.HasPrefix(name, "tsf:") && name != "tsf:validator" && name != "tsf:length") || strings.HasPrefix(name, "openapi:") {
+		payload := "{kind: 4}"
+		if value != nil {
+			payload = r.render(value, nil)
+		}
+		return typeAnnotationMarker("TypeAnnotation", name, payload), true
+	}
+	if value == nil || value.Flags()&shimchecker.TypeFlagsLiteral == 0 {
+		return r.unsupported(), true
+	}
+	expr := typiaTagMarkerExpr(schemametadata.IMetadataTypeTag{Kind: name, Value: value.AsLiteralType().Value()})
+	if expr == "" {
+		return r.unsupported(), true
+	}
+	return expr, true
+}
+
+// Database annotations carry plain values, not reflected types. Only encode
+// options whose values can be recovered directly from literal property types.
+func (r *indexedTypeRenderer) databaseOptions(typ *shimchecker.Type) string {
+	if typ == nil || typ.Flags()&shimchecker.TypeFlagsObject == 0 || typ.IsClass() ||
+		r.checker.TypeHasCallOrConstructSignatures(typ) || len(r.checker.GetIndexInfosOfType(typ)) != 0 {
+		return r.unsupported()
+	}
+	fields := []string{}
+	for _, property := range r.checker.GetPropertiesOfType(typ) {
+		if property.Flags&shimast.SymbolFlagsOptional != 0 || !utf8.ValidString(property.Name) || property.Name == "__proto__" {
+			return r.unsupported()
+		}
+		value := r.checker.GetTypeOfSymbol(property)
+		switch {
+		case value == nil:
+			return r.unsupported()
+		case value.Flags()&shimchecker.TypeFlagsNull != 0:
+			fields = append(fields, quote(property.Name)+": null")
+		case value.Flags()&(shimchecker.TypeFlagsStringLiteral|shimchecker.TypeFlagsNumberLiteral|shimchecker.TypeFlagsBooleanLiteral) != 0:
+			literal := value.AsLiteralType().Value()
+			if literal == nil {
+				return r.unsupported()
+			}
+			fields = append(fields, quote(property.Name)+": "+typiaLiteralExpr(literal))
+		default:
+			return r.unsupported()
+		}
+	}
+	return "{" + strings.Join(fields, ", ") + "}"
 }
 
 func isIndexedFoundationAlias(symbol *shimast.Symbol) bool {

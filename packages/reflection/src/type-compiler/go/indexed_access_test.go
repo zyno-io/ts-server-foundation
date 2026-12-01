@@ -168,16 +168,17 @@ export class Controller {
 }
 
 const (
-	indexedCarrier   = `{kind: 12, types: [{kind: 10, literal: "twilio"}, {kind: 10, literal: "telnyx"}]}`
-	indexedTheme     = `{kind: 12, types: [{kind: 10, literal: "dark"}, {kind: 10, literal: "light"}]}`
-	indexedMaybe     = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}, {kind: 5}]}`
-	indexedNonNull   = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}]}`
-	indexedUnion     = `{kind: 12, types: [` + indexedCarrier + `, {kind: 5}]}`
-	indexedTier      = `{kind: 11, typeName: "Tier", values: ["free", "pro"]}`
-	indexedInherited = `{kind: 12, types: [{kind: 10, literal: "y"}, {kind: 10, literal: "x"}]}`
-	indexedDate      = `{kind: 16, typeName: "Date", classType: () => (typeof Date !== "undefined" ? Date : (typeof exports !== "undefined" ? exports.Date : undefined))}`
-	indexedOwner     = `{kind: 16, typeName: "Owner", classType: () => (typeof Owner !== "undefined" ? Owner : (typeof exports !== "undefined" ? exports.Owner : undefined))}`
-	indexedRegion    = `{kind: 18, typeName: "Region", types: [{kind: 20, name: "code", type: {kind: 6}, optional: false}]}`
+	indexedCarrier    = `{kind: 12, types: [{kind: 10, literal: "twilio"}, {kind: 10, literal: "telnyx"}]}`
+	indexedTheme      = `{kind: 12, types: [{kind: 10, literal: "dark"}, {kind: 10, literal: "light"}]}`
+	indexedMaybe      = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}, {kind: 5}]}`
+	indexedNonNull    = `{kind: 12, types: [{kind: 10, literal: "a"}, {kind: 10, literal: "b"}]}`
+	indexedUnion      = `{kind: 12, types: [` + indexedCarrier + `, {kind: 5}]}`
+	indexedEnumInline = `, annotations: {"openapi:inline": {kind: 10, literal: true}}}`
+	indexedTier       = `{kind: 11, typeName: "Tier", values: ["free", "pro"]}`
+	indexedInherited  = `{kind: 12, types: [{kind: 10, literal: "y"}, {kind: 10, literal: "x"}]}`
+	indexedDate       = `{kind: 16, typeName: "Date", classType: () => (typeof Date !== "undefined" ? Date : (typeof exports !== "undefined" ? exports.Date : undefined))}`
+	indexedOwner      = `{kind: 16, typeName: "Owner", classType: () => (typeof Owner !== "undefined" ? Owner : (typeof exports !== "undefined" ? exports.Owner : undefined))}`
+	indexedRegion     = `{kind: 18, typeName: "Region", types: [{kind: 20, name: "code", type: {kind: 6}, optional: false}]}`
 )
 
 // indexedAccessSurfaces returns, for each text-encoder surface of the fixture, the metadata of each
@@ -276,7 +277,7 @@ func TestIndexedAccessOnUnreadableDeclarationsResolves(t *testing.T) {
 		"pkgCarrier":    indexedCarrier,
 		"pkgCount":      `{kind: 7}`,
 		"pkgFlag":       `{kind: 8}`,
-		"pkgTier":       indexedTier,
+		"pkgTier":       strings.TrimSuffix(indexedTier, "}") + indexedEnumInline,
 		"pkgOwner":      `{kind: 18, typeName: "Owner", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}]}`,
 		"pkgNote":       `{kind: 12, types: [{kind: 6}, {kind: 4}]}`,
 		"pkgTheme":      indexedTheme,

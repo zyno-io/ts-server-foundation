@@ -178,9 +178,9 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 		"utility":          indexedCarrier,
 		"namespace":        indexedCarrier,
 		"unionKey":         `{kind: 12, types: [{kind: 6}, {kind: 7}]}`,
-		"pkgTier":          `{kind: 11, typeName: "Tier", values: ["package", "other"]}`,
-		"numericTier":      `{kind: 11, typeName: "NumericTier", values: [1]}`,
-		"stringTier":       `{kind: 11, typeName: "StringTier", values: ["1"]}`,
+		"pkgTier":          `{kind: 11, typeName: "Tier", values: ["package", "other"]` + indexedEnumInline,
+		"numericTier":      `{kind: 11, typeName: "NumericTier", values: [1]` + indexedEnumInline,
+		"stringTier":       `{kind: 11, typeName: "StringTier", values: ["1"]` + indexedEnumInline,
 		"enumMember":       `{kind: 10, literal: "other"}`,
 		"localTier":        `{kind: 11, typeName: "Tier", values: ["local"]}`,
 		"pathDate":         indexedDatePlaceholderName + "()",
@@ -207,16 +207,12 @@ func TestIndexedAccessCheckerSemantics(t *testing.T) {
 	marker := classProperty(t, reg, "Holder", "pathTag")
 	assertContainsAll(t, marker, `literal: "z"`, `literal: "a"`, `"tsf:hasDefault": {kind: 4}`)
 	assertNotContains(t, marker, "__tsf_runtime_")
-	custom := classProperty(t, reg, "Holder", "marker")
-	assertContainsAll(t, custom, "{kind: 6}")
-	for _, ref := range []string{"Rules", "classType", "__tsf_runtime_"} {
-		assertNotContains(t, custom, ref)
-	}
-	for _, prop := range []string{"recur", "recurIx"} {
-		got := classProperty(t, reg, "Holder", prop)
-		if len(got) > 1000 || !strings.Contains(got, `name: "next"`) {
-			t.Errorf("Holder.%s did not render a bounded recursive type: %s", prop, got)
-		}
+	for prop, access := range map[string]string{
+		"marker":  "DirectAccount['tagged']",
+		"recur":   "DirectAccount['recursive']",
+		"recurIx": "DirectAccount['recursiveIx']",
+	} {
+		assertIndexedAccessUnknown(t, reg, "Holder", prop, access)
 	}
 }
 
@@ -270,8 +266,7 @@ export class RecursiveHolder {
 			t.Errorf("%s = %s, want number", prop, got)
 		}
 	}
-	got := classProperty(t, reg, "RecursiveHolder", "element")
-	assertContainsAll(t, got, "{kind: 14, type: {kind: 2}}")
+	assertIndexedAccessUnknown(t, reg, "RecursiveHolder", "element", "Recursive[number]")
 }
 
 func TestIndexedAccessEmissionUsesConsumerBindings(t *testing.T) {

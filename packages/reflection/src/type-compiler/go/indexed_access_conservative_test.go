@@ -1,0 +1,234 @@
+package main
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func assertIndexedAccessUnknown(t *testing.T, reg *registry, class, property, access string) {
+	t.Helper()
+	want := "{kind: 2, typeName: " + quote(access) + "}"
+	if got := classProperty(t, reg, class, property); got != want {
+		t.Errorf("%s.%s = %s, want %s", class, property, got, want)
+	}
+}
+
+func TestIndexedAccessRejectsLossyShapes(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `
+interface Numeric { [key: number]: string }
+declare class Serialized { field: string; toJSON(): 'wire'; }
+export declare class Pkg {
+    args: [string, ...number[]];
+    optionalTuple: [label: string, flag?: boolean];
+    fixedTuple: readonly [label: string, flag: boolean];
+    numberIndex: Numeric;
+    numericRecord: Record<number, { id: number }>;
+    symbolIndex: { [key: symbol]: boolean };
+    nested: { ok: string; payload: Numeric };
+    value: Serialized;
+}
+`
+	files["consumer.ts"] = `
+import { http } from '@zyno-io/ts-server-foundation';
+import type { Pkg } from '@scope/direct';
+export class Holder {
+    rest: Pkg['args'];
+    optionalTuple: Pkg['optionalTuple'];
+    fixedTuple: Pkg['fixedTuple'];
+    numberIndex: Pkg['numberIndex'];
+    numericRecord: Pkg['numericRecord'];
+    symbolIndex: Pkg['symbolIndex'];
+    nested: Pkg['nested'];
+    directIndex: Pkg['numberIndex'][42];
+    value: Pkg['value'];
+}
+/** Projection */
+interface IProjection { item: Pkg['value']; }
+export class Controller {
+    @http.GET()
+    list(): Promise<IProjection[]> { return null as never; }
+}
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for name, access := range map[string]string{
+		"rest": "Pkg['args']", "optionalTuple": "Pkg['optionalTuple']", "numberIndex": "Pkg['numberIndex']",
+		"numericRecord": "Pkg['numericRecord']", "symbolIndex": "Pkg['symbolIndex']", "nested": "Pkg['nested']", "value": "Pkg['value']",
+	} {
+		assertIndexedAccessUnknown(t, reg, "Holder", name, access)
+	}
+	if got := classProperty(t, reg, "Holder", "fixedTuple"); got != `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 8}}]}` {
+		t.Errorf("fixed tuple = %s", got)
+	}
+	if got := classProperty(t, reg, "Holder", "directIndex"); got != "{kind: 6}" {
+		t.Errorf("numeric index lookup = %s, want string", got)
+	}
+	route := indexedAccessRoute(t, reg, "Controller", "list")
+	assertContainsAll(t, route, `name: "item", type: {kind: 2, typeName: "Pkg['value']"}`)
+	assertNotContains(t, route, `name: "field"`)
+}
+
+func TestIndexedAccessPreservesMarkerAliases(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@zyno-io/ts-server-foundation/index.d.ts"] = indexedAccessFoundationTypes + `
+export type ApiName<T extends string> = TypeAnnotation<'openapi:name', T>;
+export type ApiType<Name extends string, T> = T & ApiName<Name>;
+export type OnUpdate<T extends string> = TypeAnnotation<'tsf:onUpdate', T>;
+export type MySQL<Options extends object = {}> = TypeAnnotation<'database:mysql', Options>;
+export type Unhandled<T> = TypeAnnotation<'test:unhandled', T>;
+`
+	files["node_modules/@scope/direct/index.d.ts"] = `
+import type {ApiType, OnUpdate as Update, MySQL, Unhandled} from '@zyno-io/ts-server-foundation';
+type OnUpdate<T> = { actual: T };
+type Tag<K extends string, V> = { readonly 'typia.tag'?: { readonly kind: K; readonly value: V; target: 'string' } };
+interface Fields<T extends string> {
+    onUpdate: Date & Update<T>;
+}
+export interface MarkerCases extends Fields<'CURRENT_TIMESTAMP'> {
+    api: ApiType<'PublishedName', { field: string }>;
+    mySql: string & MySQL<{ type: 'varchar' }>;
+    custom: OnUpdate<'local'>;
+    unsafe: string & Unhandled<{ callback(): string }>;
+    optionTag: string & Tag<'openapi:example', { id: 'sample' }>;
+}
+`
+	files["consumer.ts"] = `
+import type {MarkerCases} from '@scope/direct';
+export class Holder {
+    api: MarkerCases['api'];
+    onUpdate: MarkerCases['onUpdate'];
+    mySql: MarkerCases['mySql'];
+    custom: MarkerCases['custom'];
+    unsafe: MarkerCases['unsafe'];
+    optionTag: MarkerCases['optionTag'];
+}
+`
+	reg := loadIndexedAccessFixture(t, files)
+	assertContainsAll(t, classProperty(t, reg, "Holder", "api"), `name: "field"`, `"openapi:name": {kind: 10, literal: "PublishedName"}`)
+	assertContainsAll(t, classProperty(t, reg, "Holder", "onUpdate"), indexedDatePlaceholderName+"()", `"tsf:onUpdate": {kind: 10, literal: "CURRENT_TIMESTAMP"}`)
+	assertContainsAll(t, classProperty(t, reg, "Holder", "mySql"), `{kind: 6}`, `database: {mysql: {"type": "varchar"}}`)
+	assertContainsAll(t, classProperty(t, reg, "Holder", "custom"), `name: "actual", type: {kind: 10, literal: "local"}`)
+	assertNotContains(t, classProperty(t, reg, "Holder", "custom"), "tsf:onUpdate")
+	assertIndexedAccessUnknown(t, reg, "Holder", "unsafe", "MarkerCases['unsafe']")
+	assertContainsAll(t, classProperty(t, reg, "Holder", "optionTag"), `"openapi:example": {kind: 18`, `literal: "sample"`)
+}
+
+func TestIndexedAccessNestedSourceNodes(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `export interface Pkg { carrier: 'twilio' | 'telnyx'; name: string; count: number }`
+	files["consumer.ts"] = `
+import type {Pkg} from '@scope/direct';
+class Local { prop: Pkg['carrier']; }
+type Pair<A, B> = [A, B];
+export class Holder {
+    nested: Local['prop'];
+    pair: Pair<Pkg['name'], Pkg['count']>;
+    duplicate: Pair<Pkg['name'], Pkg['name']>;
+    mixed: Pair<'local', Pkg['count']>;
+}
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for name, want := range map[string]string{
+		"nested":    indexedCarrier,
+		"pair":      `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 7}}], typeName: "Pair"}`,
+		"duplicate": `{kind: 15, types: [{type: {kind: 6}}, {type: {kind: 6}}], typeName: "Pair"}`,
+		"mixed":     `{kind: 15, types: [{type: {kind: 10, literal: "local"}}, {type: {kind: 7}}], typeName: "Pair"}`,
+	} {
+		if got := classProperty(t, reg, "Holder", name); got != want {
+			t.Errorf("Holder.%s = %s, want %s", name, got, want)
+		}
+	}
+}
+
+func TestIndexedAccessDateUsesOnlyVisibleBindings(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `
+export declare class Pkg { when: Date; dated: { date: Date; label: string }; }
+`
+	files["consumer.ts"] = `
+import type {Pkg} from '@scope/direct';
+function unused(globalThis: unknown) { return globalThis; }
+export class Holder { when: Pkg['when']; }
+export function scoped(globalThis: { Date: unknown }) {
+    class Inner { when: Pkg['when']; dated: Pkg['dated']; }
+    return Inner;
+}
+`
+	root := writeIndexedAccessFixture(t, files)
+	output, _ := compileFixture(t, root, filepath.Join(root, "out"))
+	js := output["consumer.js"]
+	if count := strings.Count(js, "() => globalThis.Date"); count != 1 {
+		t.Errorf("emitted %d Date thunks, want one for the unshadowed Holder", count)
+	}
+	head, tail, ok := strings.Cut(js, "function scoped(globalThis)")
+	if !ok || !strings.Contains(head, "() => globalThis.Date") || strings.Contains(tail, "() => globalThis.Date") {
+		t.Fatalf("Date thunk is in the wrong scope:\n%s", js)
+	}
+	assertNotContains(t, tail, `\"name\":\"label\"`)
+	assertNotContains(t, js, indexedDateGuardName)
+}
+
+func TestIndexedAccessOptionalBooleanAndEnums(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	files["node_modules/@scope/direct/index.d.ts"] = `
+export enum Tier { A = 'silver', B = 'gold' }
+export enum Single { A = 1 }
+export declare class Pkg { flag?: boolean; tier?: Tier; single?: Single; onlyTrue?: true; }
+`
+	files["consumer.ts"] = `
+import type {Pkg} from '@scope/direct';
+export class Holder { flag: Pkg['flag']; tier: Pkg['tier']; single: Pkg['single']; onlyTrue: Pkg['onlyTrue']; }
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for name, want := range map[string]string{
+		"flag":     `{kind: 12, types: [{kind: 8}, {kind: 4}]}`,
+		"tier":     `{kind: 12, types: [{kind: 11, typeName: "Tier", values: ["silver", "gold"]` + indexedEnumInline + `, {kind: 4}]}`,
+		"single":   `{kind: 12, types: [{kind: 11, typeName: "Single", values: [1]` + indexedEnumInline + `, {kind: 4}]}`,
+		"onlyTrue": `{kind: 12, types: [{kind: 10, literal: true}, {kind: 4}]}`,
+	} {
+		if got := classProperty(t, reg, "Holder", name); got != want {
+			t.Errorf("Holder.%s = %s, want %s", name, got, want)
+		}
+	}
+}
+
+func TestIndexedAccessLongAliasChainKeepsLegacyConstructor(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	var ts strings.Builder
+	ts.WriteString("class Dean { id: number }; type L0 = { value: Dean };\n")
+	for i := 1; i <= 84; i++ {
+		fmt.Fprintf(&ts, "type L%d = L%d;\n", i, i-1)
+	}
+	ts.WriteString("export class Holder { v: L84['value']; }")
+	files["consumer.ts"] = ts.String()
+	reg := loadIndexedAccessFixture(t, files)
+	want := `{kind: 16, typeName: "Dean", classType: () => (typeof Dean !== "undefined" ? Dean : (typeof exports !== "undefined" ? exports.Dean : undefined))}`
+	if got := classProperty(t, reg, "Holder", "v"); got != want {
+		t.Errorf("deep alias metadata = %s, want the legacy constructor", got)
+	}
+}
+
+func TestIndexedAccessRenderBudgetIsAtomic(t *testing.T) {
+	files := indexedAccessFixtureFiles()
+	var ts strings.Builder
+	ts.WriteString("type L0 = { leaf: number };\n")
+	for i := 1; i <= 15; i++ {
+		fmt.Fprintf(&ts, "type L%d = { left: L%d; right: L%d };\n", i, i-1, i-1)
+	}
+	ts.WriteString("export interface Box { value: L15; small: L3 }")
+	files["node_modules/@scope/direct/index.d.ts"] = ts.String()
+	files["consumer.ts"] = `
+import type {Box} from '@scope/direct';
+export class Holder { tree: Box['value']; repeat: Box['value']; small: Box['small']; smallAgain: Box['small']; }
+`
+	reg := loadIndexedAccessFixture(t, files)
+	for _, name := range []string{"tree", "repeat"} {
+		assertIndexedAccessUnknown(t, reg, "Holder", name, "Box['value']")
+	}
+	small := classProperty(t, reg, "Holder", "small")
+	if strings.Count(small, `name: "leaf"`) != 8 || classProperty(t, reg, "Holder", "smallAgain") != small {
+		t.Errorf("small shared tree should retain all eight leaves: %s", small)
+	}
+}

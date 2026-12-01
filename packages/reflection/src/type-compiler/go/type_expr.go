@@ -310,7 +310,11 @@ func genericTypeExpr(info *fileInfo, reg *registry, raw string, name string, arg
 			// Let the type encoder classify the instantiated body. Its supported
 			// object, tuple, array, and generic syntax also contains brackets and
 			// colons; the unsupported-syntax fallback runs after those cases.
-			return withTypeName(typeExprFromResolvedText(owner, reg, out, ctx), name)
+			legacy := typeExprFromResolvedText(owner, reg, out, ctx)
+			if expr, ok := indexedTupleAliasExpr(info, reg, owner, alias, raw, out, legacy, ctx); ok {
+				return withTypeName(expr, name)
+			}
+			return withTypeName(legacy, name)
 		}
 		if decl, owner, _, ok := resolveInterfaceDeclRefAt(info, reg, name, ctx.pos); ok {
 			return interfaceObjectLiteralExpr(owner, reg, name, instantiateInterfaceDecl(decl, args), ctx)
@@ -798,7 +802,7 @@ func indexedAccessTypeExpr(info *fileInfo, reg *registry, raw string, ctx *typeC
 	}
 	if propertyName, ok := indexedAccessPropertyName(index); ok {
 		if propertyType, owner, ok := propertyTypeText(info, reg, source, propertyName, ctx); ok {
-			return typeExprFromResolvedText(owner, reg, propertyType, ctx), true
+			return indexedPropertyTextExpr(info, reg, owner, raw, propertyType, ctx), true
 		}
 	}
 	if strings.TrimSpace(index) == "number" {
@@ -859,21 +863,32 @@ func resolveTypeText(info *fileInfo, reg *registry, raw string, ctx *typeContext
 }
 
 func propertyTypeText(info *fileInfo, reg *registry, source string, propertyName string, ctx *typeContext) (string, *fileInfo, bool) {
-	source = strings.TrimSpace(trimParens(source))
-	lookup := propertyLookup{info, source, propertyName}
-	if ctx.propertyLookups[lookup] || len(ctx.propertyLookups) >= 80 {
-		return "", nil, false
-	}
 	if ctx.propertyLookups == nil {
 		ctx.propertyLookups = map[propertyLookup]bool{}
 	}
-	ctx.propertyLookups[lookup] = true
-	defer delete(ctx.propertyLookups, lookup)
-	if resolved, owner, ok := resolveTypeText(info, reg, source, ctx); ok && strings.TrimSpace(resolved) != source {
-		return propertyTypeText(owner, reg, resolved, propertyName, ctx)
-	}
-	if strings.HasSuffix(source, "[]") {
-		return propertyTypeText(info, reg, strings.TrimSpace(strings.TrimSuffix(source, "[]")), propertyName, ctx)
+	var lookups []propertyLookup
+	defer func() {
+		for _, lookup := range lookups {
+			delete(ctx.propertyLookups, lookup)
+		}
+	}()
+	for {
+		source = strings.TrimSpace(trimParens(source))
+		lookup := propertyLookup{info, source, propertyName}
+		if ctx.propertyLookups[lookup] {
+			return "", nil, false
+		}
+		ctx.propertyLookups[lookup] = true
+		lookups = append(lookups, lookup)
+		if resolved, owner, ok := resolveTypeText(info, reg, source, ctx); ok && strings.TrimSpace(resolved) != source {
+			info, source = owner, resolved
+			continue
+		}
+		if strings.HasSuffix(source, "[]") {
+			source = strings.TrimSuffix(source, "[]")
+			continue
+		}
+		break
 	}
 	if parts := splitTop(source, "&"); len(parts) > 1 {
 		propertyType := ""

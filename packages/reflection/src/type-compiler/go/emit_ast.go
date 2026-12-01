@@ -21,51 +21,58 @@ type astOptionalModuleLoader struct {
 }
 
 type astImportRegistry struct {
-	ec                  *shimprinter.EmitContext
-	sourceFile          *shimast.SourceFile
-	commonJS            bool
-	assets              map[string]*astImportAsset
-	order               []string
-	loaders             map[string]*astOptionalModuleLoader
-	loaderOrder         []string
-	loaderPrefix        string
-	indexedDateTemplate *shimast.Node
+	ec                   *shimprinter.EmitContext
+	sourceFile           *shimast.SourceFile
+	commonJS             bool
+	assets               map[string]*astImportAsset
+	order                []string
+	loaders              map[string]*astOptionalModuleLoader
+	loaderOrder          []string
+	loaderPrefix         string
+	indexedDateTemplates [2]*shimast.Node
+	metadataSite         *shimast.Node
 }
 
 // Indexed-access metadata can be reused by a different module from the one
 // declaring the type. Check the module that will actually hold the thunk.
+func (registry *astImportRegistry) canBindIndexedDate() bool {
+	site := registry.metadataSite
+	if site == nil && registry.sourceFile != nil {
+		site = registry.sourceFile.AsNode()
+	}
+	return site != nil && !hasVisibleGlobalThisBinding(site)
+}
+
 func (registry *astImportRegistry) indexedDate() *shimast.Node {
-	if registry.indexedDateTemplate == nil {
-		expr := `{kind: 2, typeName: "Date"}`
-		if registry.sourceFile != nil && !hasGlobalThisBinding(registry.sourceFile.AsNode()) {
+	slot := 0
+	if registry.canBindIndexedDate() {
+		slot = 1
+	}
+	if registry.indexedDateTemplates[slot] == nil {
+		expr := `{kind: 2}`
+		if slot == 1 {
 			expr = `{kind: 16, typeName: "Date", classType: () => globalThis.Date}`
 		}
 		template, err := parseExpressionTemplate(expr)
 		if err != nil {
 			panic(err)
 		}
-		registry.indexedDateTemplate = template.parsed
+		registry.indexedDateTemplates[slot] = template.parsed
 	}
-	return registry.ec.Factory.DeepCloneNode(registry.indexedDateTemplate)
+	return registry.ec.Factory.DeepCloneNode(registry.indexedDateTemplates[slot])
 }
 
-func hasGlobalThisBinding(root *shimast.Node) bool {
-	nodes := []*shimast.Node{root}
-	for len(nodes) > 0 {
-		node := nodes[len(nodes)-1]
-		nodes = nodes[:len(nodes)-1]
-		if node.Locals()["globalThis"] != nil {
+func hasVisibleGlobalThisBinding(site *shimast.Node) bool {
+	for node := site; node != nil; node = node.Parent {
+		if symbol := node.Locals()["globalThis"]; symbol != nil && symbol.Flags&(shimast.SymbolFlagsValue|shimast.SymbolFlagsAlias) != 0 {
 			return true
 		}
-		if node.Kind == shimast.KindFunctionExpression || node.Kind == shimast.KindClassExpression {
+		switch node.Kind {
+		case shimast.KindFunctionExpression, shimast.KindClassExpression, shimast.KindClassDeclaration:
 			if name := node.Name(); name != nil && name.Text() == "globalThis" {
 				return true
 			}
 		}
-		node.ForEachChild(func(child *shimast.Node) bool {
-			nodes = append(nodes, child)
-			return false
-		})
 	}
 	return false
 }
@@ -310,6 +317,10 @@ func metadataTransform(plans emissionPlans) driver.PluginTransform {
 				return nil
 			}
 			original := ec.MostOriginal(node)
+			site := original
+			if site == nil {
+				site = node
+			}
 			originalPos := node.Pos()
 			if original != nil {
 				originalPos = original.Pos()
@@ -320,6 +331,8 @@ func metadataTransform(plans emissionPlans) driver.PluginTransform {
 				if !ok || visited == nil || visited.Kind != shimast.KindCallExpression {
 					return visited
 				}
+				imports.metadataSite = site
+				defer func() { imports.metadataSite = nil }()
 				return updateMetadataCall(ec, visited.AsCallExpression(), callPlan, imports, runtimeReferences, plan.metadataTypeResolver)
 			}
 			if node.Kind == shimast.KindClassDeclaration {
@@ -328,6 +341,8 @@ func metadataTransform(plans emissionPlans) driver.PluginTransform {
 				if !ok || visited == nil || visited.Kind != shimast.KindClassDeclaration {
 					return visited
 				}
+				imports.metadataSite = site
+				defer func() { imports.metadataSite = nil }()
 				metadata := materializeCompactMetadataExpression(
 					ec,
 					imports,
