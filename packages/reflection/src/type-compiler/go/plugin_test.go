@@ -1117,6 +1117,36 @@ func TestMetadataTypeInternerDeduplicatesExpressionsAndAvoidsSourceNames(t *test
 	}
 }
 
+func TestMetadataTypeInternerCachesRecoveredDocReferencesPerPass(t *testing.T) {
+	file := parseTestSourceFile(t, "/project/reused.ts", "interface Reused {}")
+	node := file.Statements.Nodes[0]
+	recovery := &interfaceDocRecovery{
+		candidates: []*interfaceDocCandidate{
+			{node: node, payloads: map[int]string{-1: `description: "Shared docs."`}},
+			{node: node, payloads: map[int]string{-1: `description: "Shared docs."`}},
+		},
+	}
+	first := "{kind: 6, " + recoveredDocStart + "0:-1\x00}"
+	second := "{kind: 6, " + recoveredDocStart + "1:-1\x00}"
+	interner := newMetadataTypeInterner("")
+	interner.recovery = recovery
+	ref := interner.reference(first)
+	if interner.reference(first) != ref || interner.reference(second) != ref || len(interner.expressions) != 1 {
+		t.Fatal("equivalent raw and expanded expressions should all reuse one reference")
+	}
+	if interner.references[first] != ref || interner.references[second] != ref ||
+		!interner.sharedDocs[0] || !interner.sharedDocs[1] {
+		t.Fatal("both raw inputs and both documentation sources must be recorded")
+	}
+
+	recovery.suppress(map[int]bool{0: true})
+	retried := newMetadataTypeInterner("")
+	retried.recovery = recovery
+	if retried.reference(first) == retried.reference(second) || len(retried.expressions) != 2 || retried.sharedDocs[0] {
+		t.Fatal("a new emission pass must expand the references with its current documentation suppression")
+	}
+}
+
 func TestTypeExprResolvesReexportedGenericAliases(t *testing.T) {
 	consumer, reg := testTypeInfo()
 	consumer.moduleKey = "test/consumer"

@@ -37,6 +37,7 @@ type classEmissionPlan struct {
 
 type metadataTypeInterner struct {
 	names       map[string]string
+	references  map[string]string
 	expressions []expressionTemplate
 	prefix      string
 	err         error
@@ -54,9 +55,15 @@ func newMetadataTypeInterner(sourceText string) *metadataTypeInterner {
 	return &metadataTypeInterner{names: map[string]string{}, prefix: prefix}
 }
 
-func (interner *metadataTypeInterner) reference(expr string) string {
+func (interner *metadataTypeInterner) reference(unexpanded string) string {
+	if reference := interner.references[unexpanded]; reference != "" {
+		return reference
+	}
 	var recovered map[int]bool
-	expr = interner.recovery.render(expr, &recovered)
+	expr := interner.recovery.render(unexpanded, &recovered)
+	if reference := interner.names[expr]; reference != "" {
+		return interner.cacheReference(unexpanded, reference, recovered)
+	}
 	template, err := parseExpressionTemplate(expr)
 	if err != nil {
 		if interner.err == nil {
@@ -68,14 +75,21 @@ func (interner *metadataTypeInterner) reference(expr string) string {
 		addRecoveredSources(&interner.inlineDocs, recovered)
 		return expr
 	}
-	addRecoveredSources(&interner.sharedDocs, recovered)
-	if name := interner.names[expr]; name != "" {
-		return fmt.Sprintf("%s(%s)", interner.prefix, name)
-	}
-	name := fmt.Sprintf("%d", len(interner.expressions))
-	interner.names[expr] = name
+	reference := fmt.Sprintf("%s(%d)", interner.prefix, len(interner.expressions))
+	interner.names[expr] = reference
 	interner.expressions = append(interner.expressions, template)
-	return fmt.Sprintf("%s(%s)", interner.prefix, name)
+	return interner.cacheReference(unexpanded, reference, recovered)
+}
+
+func (interner *metadataTypeInterner) cacheReference(unexpanded, reference string, recovered map[int]bool) string {
+	// Distinct inputs can expand to the same expression. Track all their docs
+	// so the size fallback can omit them in the next emission pass.
+	addRecoveredSources(&interner.sharedDocs, recovered)
+	if interner.references == nil {
+		interner.references = make(map[string]string)
+	}
+	interner.references[unexpanded] = reference
+	return reference
 }
 
 // Shared metadata is emitted at module scope. Only JSON data and primitive
