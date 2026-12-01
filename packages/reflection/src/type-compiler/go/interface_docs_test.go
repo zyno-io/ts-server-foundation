@@ -43,7 +43,7 @@ func TestRecoverInterfaceDocs(t *testing.T) {
 				if !ok || decl.source != "text" {
 					t.Fatal("expected the base text-lowered declaration")
 				}
-				assertInterfaceMetadata(t, interfaceExprForTest(info, reg, "Transfer"), want)
+				assertInterfaceMetadata(t, reg.interfaceDocs.render(interfaceExprForTest(info, reg, "Transfer"), nil), want)
 			})
 		}
 	}
@@ -156,7 +156,7 @@ interface DefaultSplit {
 	id: string;
 }
 `)
-			assertInterfaceMetadata(t, aliasMetadataExpression(info, reg),
+			assertInterfaceMetadata(t, reg.interfaceDocs.render(aliasMetadataExpression(info, reg), nil),
 				`{"DefaultSplit": {kind: 18, typeName: "DefaultSplit", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false, description: "Default identifier."}], description: "The default interface can be exported with the modifiers and the interface keyword on separate lines."}, "ExportSplit": {kind: 18, typeName: "ExportSplit", types: [{kind: 20, name: "id", type: {kind: 6}, optional: false}]}, "Shift": {kind: 18, typeName: "Shift", types: [{kind: 20, name: "b ", type: {kind: 12, types: [{kind: 6}, {kind: 4}]}, optional: true}]}}`)
 		})
 	}

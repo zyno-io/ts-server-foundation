@@ -383,6 +383,9 @@ func interfaceObjectLiteralExpr(info *fileInfo, reg *registry, typeName string, 
 		"types: [" + renderUtilityProperties(info, reg, props, ctx) + "]",
 	}
 	items = append(items, decl.doc.fieldItems()...)
+	if decl.recovery != nil {
+		items = append(items, decl.recovery.fieldReference(-1)...)
+	}
 	if len(decl.params) != 0 {
 		items = append(items, "typeParameters: "+stringSliceExpr(decl.params))
 	}
@@ -411,6 +414,9 @@ func interfaceObjectLiteralExprPreferred(info *fileInfo, reg *registry, typeName
 		"types: [" + renderPreferredUtilityProperties(info, reg, props, ctx) + "]",
 	}
 	items = append(items, decl.doc.fieldItems()...)
+	if decl.recovery != nil {
+		items = append(items, decl.recovery.fieldReference(-1)...)
+	}
 	if len(decl.params) != 0 {
 		items = append(items, "typeParameters: "+stringSliceExpr(decl.params))
 	}
@@ -560,6 +566,9 @@ func renderPreferredUtilityProperty(info *fileInfo, reg *registry, prop utilityP
 
 func renderPropertySignature(prop utilityProperty, typeExpr string) string {
 	items := append([]string{"kind: 20", "name: " + quote(prop.name), "type: " + typeExpr, "optional: " + boolLit(prop.optional)}, prop.doc.fieldItems()...)
+	if prop.recovery != nil {
+		items = append(items, prop.recovery.fieldReference(prop.recoveryIndex)...)
+	}
 	return "{" + strings.Join(items, ", ") + "}"
 }
 

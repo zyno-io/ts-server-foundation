@@ -153,7 +153,7 @@ func precomputeAliasMetadata(info *fileInfo, reg *registry, name string, alias a
 		defer delete(reg.aliasMetadataInProgress, key)
 	}
 	metadata := typeExprForNodePreferred(info, reg, alias.body, alias.typeNode, alias.pos, shouldPreferTypiaAliasMetadata(info, reg, alias.body, alias.typeNode, alias.pos))
-	if metadataExprTooLarge(metadata) {
+	if metadataExprTooLarge(metadata) && metadataExprTooLarge(withoutRecoveredDocs(metadata)) {
 		alias.metadataTooLarge = true
 		info.aliases[name] = alias
 		return

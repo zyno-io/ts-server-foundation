@@ -32,6 +32,7 @@ type registry struct {
 	classes                 map[string]*classInfo
 	external                map[string]map[string][]functionInfo
 	externalPackageRoots    map[string]string
+	interfaceDocs           *interfaceDocRecovery
 }
 
 type typiaCacheKey struct {
@@ -83,7 +84,7 @@ type interfaceInfo struct {
 	textNameEnd   int
 	textBodyStart int
 	textBodyEnd   int
-	propertyDocs  []utilityProperty
+	recovery      *interfaceDocCandidate
 }
 
 type enumInfo struct {
@@ -123,12 +124,14 @@ type propertyInfo struct {
 }
 
 type utilityProperty struct {
-	name     string
-	typeText string
-	typeNode *shimast.Node
-	optional bool
-	owner    *fileInfo
-	doc      jsDocInfo
+	name          string
+	typeText      string
+	typeNode      *shimast.Node
+	optional      bool
+	owner         *fileInfo
+	doc           jsDocInfo
+	recovery      *interfaceDocCandidate
+	recoveryIndex int
 }
 
 type methodInfo struct {
