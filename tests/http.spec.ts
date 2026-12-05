@@ -26,6 +26,7 @@ import {
     HttpQueries,
     HttpQuery,
     HttpRequest,
+    LoggerContextProps,
     LoggerHttpContextProps,
     NodeHttpResponse,
     HttpRequestStream,
@@ -34,6 +35,7 @@ import {
     HttpResponse,
     eventDispatcher,
     FileUpload,
+    getHttpContextResolver,
     httpWorkflow,
     jsonResponse,
     rawResponse,
@@ -3037,6 +3039,59 @@ describe('http router', () => {
         } finally {
             resetLogSink();
             setHttpContextResolver(() => ({ reqId: 'test-req' }));
+        }
+    });
+
+    it('includes allowlisted dotted HTTP context fields in request and application logs', async t => {
+        const entries: LogEntry[] = [];
+        const resolveHttpContext = getHttpContextResolver();
+        const registrationIndex = LoggerContextProps.push('http.ua') - 1;
+        setLogSink(entry => entries.push(entry));
+        setHttpContextResolver(request => ({
+            reqId: 'dotted-context',
+            'http.hidden': 'hidden',
+            ...(request.headers['user-agent'] !== undefined ? { 'http.ua': request.headers['user-agent'] } : {}),
+            ...(request.headers['x-test-ua'] !== undefined ? { ua: request.headers['x-test-ua'] } : {})
+        }));
+        t.after(() => {
+            LoggerContextProps.splice(registrationIndex, 1);
+            resetLogSink();
+            setHttpContextResolver(resolveHttpContext);
+        });
+
+        @http.controller('/dotted-http-context')
+        class DottedHttpContextController {
+            @http.GET()
+            get() {
+                createLogger('dotted-http-context').info('Handled');
+                return { ok: true };
+            }
+        }
+
+        process.env.APP_ENV = 'test';
+        const app = createApp({
+            controllers: [DottedHttpContextController],
+            defaultConfig: { HTTP_REQUEST_LOGGING_MODE: 'e2e' }
+        });
+        t.after(() => app.stop());
+        const server = await app.http.listen(0, '127.0.0.1');
+        const { port } = server.address() as AddressInfo;
+
+        const cases: { headers: Record<string, string>; expectedFields: Record<string, string> }[] = [
+            { headers: { 'user-agent': 'qualified' }, expectedFields: { ua: 'qualified' } },
+            { headers: { 'user-agent': 'qualified', 'x-test-ua': 'relative' }, expectedFields: { ua: 'relative' } },
+            { headers: {}, expectedFields: {} }
+        ];
+        for (const { headers, expectedFields } of cases) {
+            entries.length = 0;
+            const response = await requestNodeHttp(port, 'GET', '/dotted-http-context', headers);
+
+            assert.equal(response.statusCode, 200);
+            assert.deepStrictEqual(
+                entries.map(entry => entry.message),
+                ['Request', 'Handled', 'Response']
+            );
+            for (const entry of entries) assert.deepStrictEqual(entry.data?.http, { reqId: 'dotted-context', ...expectedFields });
         }
     });
 
