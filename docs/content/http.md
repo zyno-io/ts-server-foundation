@@ -146,6 +146,8 @@ LoggerHttpContextProps.push('tenantId');
 
 In this example, logs include `reqId` and `tenantId`; `sessionToken` remains available through `request.context` but is not logged.
 
+You can also register an HTTP field with `LoggerContextProps.push('http.tenantId')`. Both request logs and application logs within a request emit the field under `http.tenantId`. TSF reads `request.context.tenantId` first and falls back to `request.context['http.tenantId']` if the relative key is absent.
+
 Exclude additional request paths through app options. Strings match exact pathnames (regardless of query strings), while regular expressions support path patterns:
 
 ```ts

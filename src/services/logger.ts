@@ -224,8 +224,21 @@ export async function withLoggerContext<T>(data: LogData, fn: () => Promise<T>):
 export function projectLoggerHttpContext(context: unknown): LogData | undefined {
     if (!isLogObject(context)) return undefined;
 
-    const entries = LoggerHttpContextProps.flatMap(prop => (Object.hasOwn(context, prop) ? [[prop, context[prop]] as [string, unknown]] : []));
-    return entries.length ? Object.fromEntries(entries) : undefined;
+    const entries = new Map<string, unknown>();
+    for (const prop of LoggerHttpContextProps) {
+        if (Object.hasOwn(context, prop)) entries.set(prop, context[prop]);
+    }
+
+    const prefix = 'http.';
+    for (const prop of LoggerContextProps) {
+        if (!prop.startsWith(prefix)) continue;
+        const field = prop.slice(prefix.length);
+        if (!field) continue;
+        if (Object.hasOwn(context, field)) entries.set(field, context[field]);
+        else if (Object.hasOwn(context, prop)) entries.set(field, context[prop]);
+    }
+
+    return entries.size ? Object.fromEntries(entries) : undefined;
 }
 
 export function setLogSink(sink: LogSink): void {
