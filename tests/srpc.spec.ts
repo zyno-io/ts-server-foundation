@@ -3561,25 +3561,25 @@ describe('srpc', () => {
             }
         });
 
-        it('applies the configured maxBufferedBytes to negotiated client byte streams', async () => {
+        it('applies the client buffer cap to a server byte stream created before confirmation', async () => {
             const harness = await createHarness();
-            const total = 16 * MiB;
-            harness.server.registerMessageHandler('uDownload', (stream, _data) => {
-                const sender = SrpcByteStream.createSender(stream); // created before the client confirmed flow control
+            const earlySender = deferred<SrpcByteStream>();
+            harness.server.registerConnectionHandler(stream => {
+                assert.equal(stream.byteStream.flowControl, false);
+                const sender = SrpcByteStream.createSender(stream);
                 sender.on('error', () => {});
-                // Start after the client attached its (paused) receiver.
-                setTimeout(() => void writePattern(sender, total).catch(() => {}), 300);
-                return { streamId: sender.id, bytesTotal: total };
+                earlySender.resolve(sender);
             });
             const client = harness.createClient('flow-client-cap', {}, secret, { maxBufferedBytes: 2 * MiB });
             try {
                 await client.connect();
-                const download = await client.invoke('uDownload', { filename: 'big' });
-                const receiver = SrpcByteStream.createReceiver(client, download.streamId);
+                const sender = await earlySender.promise;
+                const receiver = SrpcByteStream.createReceiver(client, sender.id);
                 receiver.on('error', () => {});
                 assert.equal(client.byteStream.flowControl, true);
-                await delay(1_500);
-                assert.equal(receiver.destroyed, true, 'the paused receiver must be aborted once it exceeds maxBufferedBytes');
+                void writePattern(sender, 4 * MiB).catch(() => {});
+                await waitForCondition(() => receiver.destroyed, 3_000, 'The client did not enforce maxBufferedBytes');
+                assert.match(receiver.errored?.message ?? '', /Too many buffered SRPC byte stream bytes/);
                 assert.ok(receiver.readableLength <= 2 * MiB + 64 * 1024, `buffered ${receiver.readableLength} bytes`);
             } finally {
                 await harness.close();
