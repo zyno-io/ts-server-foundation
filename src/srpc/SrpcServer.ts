@@ -11,11 +11,12 @@ import { getTraceContext, withRemoteSpan, withSpan } from '../telemetry';
 import {
     byteStreamDestroyReason,
     ByteStreamFlowControlCapability,
-    isByteStreamFlowControlConfirmation,
     decodeByteStreamCredit,
     encodeByteStreamCredit,
+    isByteStreamFlowControlConfirmation,
     SrpcByteStream,
-    SrpcCapabilitiesHeader
+    SrpcCapabilitiesHeader,
+    supportsByteStreamFlowControl
 } from './SrpcByteStream';
 import { canonicalSrpcAuth, parseSrpcHandshake, type SrpcHandshake } from './handshake';
 import { notifySrpcObservers } from './observer';
@@ -105,6 +106,7 @@ export class SrpcServer<
 > {
     private readonly logger: ISrpcLogger;
     private readonly wsServer: WebSocket.Server;
+    private readonly byteStreamFlowControlEnabled: boolean;
     private readonly streamConnectionHandlers = new Set<(stream: SrpcStream<TMeta>) => void | Promise<void>>();
     private readonly streamDisconnectionHandlers = new Set<(stream: SrpcStream<TMeta>, cause: SrpcDisconnectCause) => void>();
     private readonly streamMessageHandlers = new Map<
@@ -147,6 +149,10 @@ export class SrpcServer<
     constructor(protected readonly options: ISrpcServerOptions<TClientOutput, TServerOutput>) {
         validateServerResourceOptions(options);
         this.logger = options.logger;
+        this.byteStreamFlowControlEnabled =
+            options.byteStreamFlowControl !== false &&
+            supportsByteStreamFlowControl(options.clientMessage) &&
+            supportsByteStreamFlowControl(options.serverMessage);
         this.wsServer = new WebSocket.Server({ noServer: true, maxPayload: this.maxMessageBytes });
         this.wsServer.on('connection', (ws, request) => this.attachConnection(ws, request));
         this.wsServer.on('headers', (headers, request) => {
@@ -669,10 +675,11 @@ export class SrpcServer<
      * transports without credits (the mesh server) override this to return false.
      */
     protected get byteStreamFlowControlSupported(): boolean {
-        return this.options.byteStreamFlowControl !== false;
+        return this.byteStreamFlowControlEnabled;
     }
 
     private confirmByteStreamFlowControl(stream: SrpcStream<TMeta>, op: NonNullable<TClientOutput['byteStreamOperation']>): boolean {
+        if (op.finish != null || op.destroy != null) return false;
         if (op.write == null || !isPlainObject(op.write) || !(op.write.chunk instanceof Uint8Array)) return false;
         if (!isByteStreamFlowControlConfirmation(op.streamId, op.write.chunk)) return false;
         if (!this.byteStreamFlowControlSupported || !stream.capabilities?.has(ByteStreamFlowControlCapability)) return false;
@@ -685,6 +692,7 @@ export class SrpcServer<
      * own even IDs on the server, so a write to one can never be data. Returns false for any other frame.
      */
     private applyByteStreamCredit(stream: SrpcStream<TMeta>, op: NonNullable<TClientOutput['byteStreamOperation']>): boolean {
+        if (op.finish != null || op.destroy != null) return false;
         if (op.write == null || !isPlainObject(op.write) || !(op.write.chunk instanceof Uint8Array)) return false;
         if (typeof op.streamId !== 'number' || !Number.isSafeInteger(op.streamId) || op.streamId <= 0 || op.streamId > MaxByteStreamId) return false;
         if (op.streamId % 2 === 1) return false;

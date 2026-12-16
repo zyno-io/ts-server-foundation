@@ -2869,13 +2869,41 @@ describe('srpc', () => {
                 });
                 try {
                     await client.connect();
-                    // Negotiation is confirmed lazily, on first byte-stream use.
-                    SrpcByteStream.createSender(client).destroy();
-                    await delay(50); // the server enables flow control when it processes the client's confirmation frame
                     const stream = (await harness.server.resolveClient(`negotiate-${serverEnabled}-${clientEnabled}`)) as SrpcStream;
+                    if (expected) await waitForCondition(() => stream.byteStream.flowControl === true, 1_000, 'Flow control was not confirmed');
                     assert.equal(client.byteStream.flowControl === true, expected);
                     assert.equal(stream.byteStream.flowControl === true, expected);
                     assert.equal(stream.capabilities?.has('byte-stream-flow-control') ?? false, clientEnabled);
+                } finally {
+                    await harness.close();
+                }
+            }
+        });
+
+        it('keeps the handshake usable when either peer codec lacks byte-stream operations', async () => {
+            const requestOnlyCodec: SrpcMessageFns<ClientMessage> = {
+                encode: ({ byteStreamOperation: _operation, ...message }) => JsonMessage.encode(message),
+                decode: JsonMessage.decode
+            };
+            for (const unsupportedPeer of ['client', 'server'] as const) {
+                const harness = await createHarness(unsupportedPeer === 'server' ? { clientMessage: requestOnlyCodec } : {});
+                harness.server.registerMessageHandler('uEcho', (_stream, { message }) => ({ message }));
+                const client = harness.createClient(
+                    'flow-request-only',
+                    {},
+                    secret,
+                    {},
+                    {
+                        clientMessage: unsupportedPeer === 'client' ? requestOnlyCodec : JsonMessage,
+                        serverMessage: JsonMessage
+                    }
+                );
+                try {
+                    await client.connect();
+                    assert.deepEqual(await client.invoke('uEcho', { message: 'ready' }), { message: 'ready' });
+                    assert.equal(client.byteStream.flowControl ?? false, false);
+                    const stream = await harness.server.resolveClient('flow-request-only');
+                    assert.equal(stream?.byteStream.flowControl, false);
                 } finally {
                     await harness.close();
                 }
@@ -2901,10 +2929,7 @@ describe('srpc', () => {
             const client = harness.createClient('flow-slow-upload');
             try {
                 await client.connect();
-                SrpcByteStream.createSender(client).destroy(); // confirms flow control on first byte-stream use
-                await delay(50);
                 const stream = (await harness.server.resolveClient('flow-slow-upload')) as SrpcStream;
-                assert.equal(stream.byteStream.flowControl, true);
 
                 const total = 24 * MiB; // three times the legacy per-connection abort threshold
                 const slowSender = SrpcByteStream.createSender(client);
@@ -2946,8 +2971,6 @@ describe('srpc', () => {
             const client = harness.createClient('flow-slow-download');
             try {
                 await client.connect();
-                SrpcByteStream.createSender(client).destroy(); // confirms flow control on first byte-stream use
-                await delay(50);
                 const download = await client.invoke('uDownload', { filename: 'big' });
                 const receiver = SrpcByteStream.createReceiver(client, download.streamId);
                 const maxBuffered = { value: 0 };
@@ -3391,6 +3414,34 @@ describe('srpc', () => {
                 await tickOnce();
                 assert.equal(SrpcByteStream.hasTerminalSender(streamable, sender.id), true);
                 assert.equal(SrpcByteStream.consumeTerminalSender(streamable, sender.id), true);
+            });
+
+            it('settles an in-flight write once when the sender is destroyed before the transport rejects it', async () => {
+                const { streamable } = fakeTransport();
+                const writeResult = deferred<boolean>();
+                streamable.byteStream.write = () => writeResult.promise;
+                const sender = SrpcByteStream.createSender(streamable);
+                sender.on('error', () => {});
+                const callbacks: Array<Error | null | undefined> = [];
+                const cancelled = new Error('cancelled');
+                sender.write(Buffer.from('in flight'), error => callbacks.push(error));
+                const closed = streamClosed(sender);
+                sender.destroy(cancelled);
+                await closed;
+                writeResult.resolve(false);
+                await tickOnce();
+                assert.deepEqual(callbacks, [cancelled]);
+                assert.equal(sender.errored, cancelled);
+            });
+
+            it('fails an oversized fixed-length read without leaving the sender stalled', async () => {
+                const { streamable, destroyed } = fakeTransport();
+                const receiver = SrpcByteStream.createReceiver(streamable, 2);
+                const failed = once(receiver, 'error');
+                assert.equal(receiver.read(17 * 1024 * 1024), null);
+                const [error] = await failed;
+                assert.ok(error instanceof RangeError);
+                assert.deepEqual(destroyed, [2]);
             });
 
             it('does not notify the peer when aborting a stream whose receiver already closed', async () => {

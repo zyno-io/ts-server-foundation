@@ -1,5 +1,7 @@
 import { Duplex } from 'node:stream';
 
+import { encodeSrpcMessage, type BaseMessage, type SrpcMessageFns } from './types';
+
 const ByteStreamInfo = Symbol('ByteStreamInfo');
 
 interface IByteStreamInfo {
@@ -62,8 +64,6 @@ export interface IByteStream {
      * it relies on its aggregate buffer cap instead.
      */
     enforceFlowControlWindow?: boolean;
-    /** Called before a stream reads `flowControl`, letting a transport finish a deferred negotiation step. */
-    activateFlowControl?(): void;
     /** Returns `bytes` of window to the remote sender of `streamId`. Required when `flowControl` is set. */
     sendCredit?(streamId: number, bytes: number): boolean | void | Promise<boolean | void>;
 }
@@ -85,6 +85,20 @@ export function isByteStreamFlowControlConfirmation(streamId: unknown, chunk: Ui
     );
 }
 
+export function byteStreamFlowControlConfirmation<T extends BaseMessage>(): T {
+    return { byteStreamOperation: { streamId: 0, write: { chunk: new Uint8Array(ByteStreamFlowControlConfirmation) } } } as T;
+}
+
+export function supportsByteStreamFlowControl<T extends BaseMessage>(codec: SrpcMessageFns<T>): boolean {
+    try {
+        const encoded = encodeSrpcMessage(codec, byteStreamFlowControlConfirmation<T>());
+        const op = codec.decode(encoded).byteStreamOperation;
+        return !!op && op.write?.chunk instanceof Uint8Array && isByteStreamFlowControlConfirmation(op.streamId, op.write.chunk);
+    } catch {
+        return false;
+    }
+}
+
 /** Response header on the WebSocket upgrade through which a server confirms the capabilities it will honor. */
 export const SrpcCapabilitiesHeader = 'x-srpc-capabilities';
 
@@ -92,6 +106,7 @@ export const SrpcCapabilitiesHeader = 'x-srpc-capabilities';
 export const ByteStreamFlowControlWindowBytes = 256 * 1024;
 const FLOW_CONTROL_GRANT_THRESHOLD = ByteStreamFlowControlWindowBytes / 4;
 const FLOW_CONTROL_MAX_FRAME_BYTES = 64 * 1024;
+const FLOW_CONTROL_MAX_READ_BYTES = 16 * 1024 * 1024;
 
 /** Encodes a credit grant as the payload of a byte-stream `write` frame sent by the receiver. */
 export function encodeByteStreamCredit(bytes: number): Uint8Array {
@@ -155,7 +170,6 @@ export class SrpcByteStream extends Duplex {
     constructor(stream: IByteStreamable, id = 0) {
         super();
         this.transport = stream.resolveByteStream?.() ?? stream.byteStream;
-        this.transport.activateFlowControl?.();
         this.flowControlled = this.transport.flowControl === true && typeof this.transport.sendCredit === 'function';
         if (this.flowControlled) this.credits = ByteStreamFlowControlWindowBytes;
         SrpcByteStream.ensureTransportInfo(this.transport);
@@ -476,6 +490,7 @@ export class SrpcByteStream extends Duplex {
                 this.credits -= size;
                 pending.offset += size;
                 const result = await Promise.resolve(this.transport.write(this._id, frame));
+                if (this.flowWrite !== pending) return;
                 if (result === false) {
                     this.flowWrite = undefined;
                     pending.callback(new Error(`SRPC byte stream ${this._id} is not writable`));
@@ -528,7 +543,7 @@ export class SrpcByteStream extends Duplex {
     private grantForLargeRead(size?: number): void {
         if (!this.flowControlled || this.isSender || this.cleaned || this.remoteFinished || this.destroyed) return;
         if (size === undefined || !Number.isFinite(size) || size <= this.readableLength) return;
-        const wanted = Math.min(size, 16 * 1024 * 1024) - this.readableLength;
+        const wanted = size - this.readableLength;
         const remainingCredit = ByteStreamFlowControlWindowBytes - (this.receivedBytes - this.grantedBytes);
         const extra = wanted - remainingCredit;
         if (extra <= 0) return;
@@ -553,6 +568,10 @@ export class SrpcByteStream extends Duplex {
     _read(): void {}
 
     override read(size?: number): any {
+        if (this.flowControlled && !this.isSender && !this.remoteFinished && size !== undefined && size > FLOW_CONTROL_MAX_READ_BYTES) {
+            this.failStream(new RangeError(`SRPC byte stream reads are limited to ${FLOW_CONTROL_MAX_READ_BYTES} bytes`));
+            return null;
+        }
         this.grantForLargeRead(size);
         const chunk = super.read(size);
         this.notifyReceiverBufferChanged();
