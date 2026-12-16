@@ -550,7 +550,9 @@ export class SrpcByteStream extends Duplex {
         this.grantedBytes += extra;
         try {
             void Promise.resolve(this.transport.sendCredit!(this._id, extra)).catch(() => {});
-        } catch {}
+        } catch {
+            // The transport owns disconnect handling if it can no longer send credits.
+        }
     }
 
     /** Returns window to the sender for bytes that have left this receiver's buffer. */
@@ -562,7 +564,9 @@ export class SrpcByteStream extends Duplex {
         this.grantedBytes += grant;
         try {
             void Promise.resolve(this.transport.sendCredit!(this._id, grant)).catch(() => {});
-        } catch {}
+        } catch {
+            // A failed credit send must not escape from a readable stream's read path.
+        }
     }
 
     _read(): void {}
@@ -747,7 +751,9 @@ function releaseStalledSender(info: IByteStreamInfo, id: number, error: Error, p
     if (pending) pending.peerNotified = true;
     try {
         void Promise.resolve(transport.destroy(id, error)).catch(() => {});
-    } catch {}
+    } catch {
+        // Preserve the pending receiver's failure even if the transport has already closed.
+    }
 }
 
 function recordClosedReceiver(info: IByteStreamInfo, id: number, failed?: { error?: Error }): void {
