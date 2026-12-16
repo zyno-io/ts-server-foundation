@@ -51,6 +51,10 @@ The command copies `template-app` and fills in:
 
 When scaffolding from an unpublished `0.0.0-dev` checkout, the generated TSF dependency uses `*`; published versions use a compatible `^<version>` range. The generated app prints its install and development commands when complete.
 
+The generated app includes a Dockerfile. Run `yarn install` to create the lockfile, then run `docker build -t my-api .`. The build compiles with the full dependency set. The runtime image carries the compiled app, the Yarn PnP loader, and the archives referenced by the production dependency map.
+
+For projects configured to use a private registry at `npm.s24.dev`, pass the registry token with `docker build --secret id=PRIVATE_NPM_TOKEN,env=PRIVATE_NPM_TOKEN -t my-api .`. Supply application configuration through the container environment at runtime.
+
 ## Development Workflow
 
 ```bash
