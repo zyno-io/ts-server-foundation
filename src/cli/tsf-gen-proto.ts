@@ -29,13 +29,13 @@ export function genProto(args = process.argv.slice(2)): number {
         return 0;
     }
 
-    mkdirSync(outputDir, { recursive: true });
     const plugin = findTsProtoPlugin();
     if (!plugin) {
-        console.error('Error: ts-proto not found. Reinstall @zyno-io/ts-server-foundation or add ts-proto to the current project.');
+        console.error('Error: ts-proto not found. Add it as a dev dependency in the workspace that runs tsf-gen-proto.');
         return 1;
     }
 
+    mkdirSync(outputDir, { recursive: true });
     const options = buildTsProtoOptions(args.slice(2));
     const protoc = resolveProtocCommand();
     const result = spawnSync(
@@ -51,7 +51,11 @@ export function genProto(args = process.argv.slice(2)): number {
         { stdio: 'inherit' }
     );
     if (result.error) {
-        console.error(result.error.message);
+        if (!Env.PROTOC && protoc.command === 'protoc' && 'code' in result.error && result.error.code === 'ENOENT') {
+            console.error('Error: protoc not found. Install it as a workspace dev dependency, put it on PATH, or set PROTOC.');
+        } else {
+            console.error(result.error.message);
+        }
         return 1;
     }
     if (result.status !== 0) return result.status ?? 1;
@@ -64,8 +68,8 @@ export function genProto(args = process.argv.slice(2)): number {
 function resolveProtocCommand(): { command: string; args: string[] } {
     if (Env.PROTOC) return { command: Env.PROTOC, args: [] };
 
-    const bundledProtoc = findProtocBin();
-    if (bundledProtoc) return { command: process.execPath, args: [bundledProtoc] };
+    const packageProtoc = findProtocBin();
+    if (packageProtoc) return { command: process.execPath, args: [packageProtoc] };
 
     return { command: 'protoc', args: [] };
 }
