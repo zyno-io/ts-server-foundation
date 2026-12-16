@@ -14,7 +14,7 @@ import {
     hasEntitySnapshot,
     markEntityClean
 } from './entity';
-import type { DatabaseDriver, DriverConnection, ExecuteResult } from './driver';
+import type { DatabaseDriver, DatabaseExecuteOptions, DriverConnection, ExecuteResult } from './driver';
 import { Env } from '../env';
 import { normalizeDatabaseError } from './errors';
 import { ColumnMetadata, EntityClass, getEntityMetadata, type EntityMetadata } from './metadata';
@@ -232,7 +232,8 @@ export class BaseDatabase {
         return createSqlQuery(text, bindings);
     }
 
-    async rawExecute(input: SqlInput, session?: DatabaseSession): Promise<ExecuteResult> {
+    /** Pass `{ retryLockErrors: true }` for a single idempotent MySQL statement on a standalone connection. */
+    async rawExecute(input: SqlInput, session?: DatabaseSession, options?: DatabaseExecuteOptions): Promise<ExecuteResult> {
         if (session?.shouldAutoFlush) await session.flush();
         const rendered = renderSql(input, this.driver.dialect);
         const sessionConnection = session?.getConnection();
@@ -244,8 +245,10 @@ export class BaseDatabase {
         notifyDatabaseQueryObservers(this, rendered, 'execute', observationId, 'start', startedAt);
         try {
             let aggregate: ExecuteResult | undefined;
-            for (const query of splitRenderedSql(rendered, this.driver.dialect)) {
-                const result = await connection.execute(query);
+            const queries = splitRenderedSql(rendered, this.driver.dialect);
+            const executeOptions = !session && !scopedConnection && queries.length === 1 ? options : undefined;
+            for (const query of queries) {
+                const result = await connection.execute(query, executeOptions);
                 if (aggregate) {
                     const next: ExecuteResult = {
                         affectedRows: aggregate.affectedRows + result.affectedRows,

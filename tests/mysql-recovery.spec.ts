@@ -41,6 +41,117 @@ async function tick(t: TestContext, delay = 100) {
     t.mock.timers.tick(delay);
 }
 
+describe('MySQL autocommit lock recovery', () => {
+    const upsert = 'INSERT INTO work_queue (id, status) SELECT id, 0 FROM source WHERE pending = 1 ON DUPLICATE KEY UPDATE status = 0';
+    const options = { retryLockErrors: true };
+
+    for (const [code, errno] of [
+        ['ER_LOCK_DEADLOCK', 1213],
+        ['ER_LOCK_WAIT_TIMEOUT', 1205]
+    ] as const) {
+        for (const details of [{ code }, { errno }]) {
+            it(`retries an opted-in write after ${Object.values(details)[0]}`, async t => {
+                t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+                let attempts = 0;
+                const error = Object.assign(new Error(code), details);
+                const f = fixture(() => {
+                    if (++attempts !== 1) return;
+                    // The default server lock wait can outlast the transport retry window.
+                    if (errno === 1205) t.mock.timers.setTime(Date.now() + 50_000);
+                    return error;
+                });
+                const db = new BaseDatabase(f.driver);
+                const observations: unknown[] = [];
+                const unregister = registerDatabaseQueryObserver(entry => {
+                    if (entry.db === db && entry.phase === 'finish') observations.push(entry.error);
+                });
+                try {
+                    const pending = db.rawExecute(upsert, undefined, options);
+                    await tick(t, 20);
+                    await pending;
+                    assert.deepEqual(f.calls, [upsert, upsert]);
+                    assert.deepEqual(f.stats(), { acquisitions: 1, destroyed: 0, released: 1 });
+                    assert.deepEqual(observations, [undefined]);
+                } finally {
+                    unregister();
+                    await f.driver.close();
+                }
+            });
+        }
+    }
+
+    it('reports the last lock error after two retries', async t => {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+        const errors = Array.from({ length: 3 }, (_, attempt) => Object.assign(new Error(`Deadlock ${attempt}`), { errno: 1213 }));
+        const f = fixture(() => errors[f.calls.length - 1]);
+        try {
+            const pending = new BaseDatabase(f.driver).rawExecute(upsert, undefined, options);
+            const rejected = assert.rejects(pending, caught => caught === errors[2]);
+            await tick(t, 20);
+            await tick(t, 40);
+            await rejected;
+            assert.deepEqual(f.calls, [upsert, upsert, upsert]);
+        } finally {
+            await f.driver.close();
+        }
+    });
+
+    it('honors scope and replay safety on raw executes', async () => {
+        const deadlock = Object.assign(new Error('Deadlock'), { errno: 1213 });
+        const disconnect = lost();
+        const increment = 'UPDATE counters SET value = value + 1';
+        const f = fixture(sql => (sql === upsert ? disconnect : sql === increment ? deadlock : undefined));
+        const db = new BaseDatabase(f.driver);
+        try {
+            await assert.rejects(db.rawExecute(increment), caught => caught === deadlock);
+            await assert.rejects(db.rawExecute(`SELECT 1; ${increment}`, undefined, options), caught => caught === deadlock);
+            await assert.rejects(
+                db.withConnection(scoped => scoped.rawExecute(increment, undefined, options)),
+                caught => caught === deadlock
+            );
+            await assert.rejects(db.rawExecute(upsert, undefined, options), caught => caught === disconnect);
+            assert.deepEqual(f.calls, [increment, 'SELECT 1', increment, increment, upsert]);
+        } finally {
+            await f.driver.close();
+        }
+    });
+
+    it('never replays a driver execute after a connection has established session state', async () => {
+        const deadlock = Object.assign(new Error('Deadlock'), { errno: 1213 });
+        const f = fixture(sql => (sql === upsert ? deadlock : undefined));
+        const connection = await f.driver.acquire();
+        try {
+            await connection.query({ sql: 'SET autocommit = 0', bindings: [] });
+            await assert.rejects(connection.execute({ sql: upsert, bindings: [] }, options), caught => caught === deadlock);
+            assert.deepEqual(f.calls, ['SET autocommit = 0', upsert]);
+        } finally {
+            await connection.release();
+            await f.driver.close();
+        }
+    });
+
+    it('leaves transaction deadlock poisoning and callback replay to the transaction policy', async () => {
+        const deadlock = Object.assign(new Error('Deadlock'), { code: 'ER_LOCK_DEADLOCK' });
+        const f = fixture(sql => (sql === upsert ? deadlock : undefined));
+        const db = new BaseDatabase(f.driver);
+        let callbacks = 0;
+        try {
+            await assert.rejects(
+                db.transaction(async session => {
+                    callbacks++;
+                    await assert.rejects(db.rawExecute(upsert, session, options), caught => caught === deadlock);
+                    await session.rawExecute('UPDATE counters SET value = 1');
+                }),
+                caught => caught === deadlock
+            );
+            assert.equal(callbacks, 1);
+            assert.deepEqual(f.calls, ['START TRANSACTION', upsert, 'ROLLBACK']);
+        } finally {
+            await f.driver.close();
+        }
+    });
+});
+
 describe('MySQL disconnect recovery', () => {
     it('discards PROTOCOL_CONNECTION_LOST and retries a read before observers see a failure', async t => {
         t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
