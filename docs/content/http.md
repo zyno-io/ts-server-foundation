@@ -114,7 +114,8 @@ Observers run once after every in-memory or Node request, including CORS, static
 The request pipeline is:
 
 ```text
-CORS preflight short circuit
+Strict request-path validation
+  -> CORS preflight short circuit
   -> prepare CORS response headers
   -> static GET handling when no registered route matches
   -> onRouteNotFound workflow and GET/HEAD fallback controller when no route or static file handled the request

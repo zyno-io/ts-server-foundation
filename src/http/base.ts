@@ -259,9 +259,8 @@ export class HttpServerRuntime<C extends BaseAppConfig = BaseAppConfig> {
     }
 
     private async handleNodeRequest(incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> {
-        const headers = normalizeIncomingHeaders(incoming.headers);
         const method = normalizeMethod(incoming.method);
-        const request = new HttpRequest(method, incoming.url ?? '/', headers, undefined, incoming);
+        const request = new HttpRequest(method, incoming.url ?? '/', incoming.headers, undefined, incoming);
         request.remoteAddress = incoming.socket.remoteAddress ?? '127.0.0.1';
         request.socket = incoming.socket;
         request.trustProxyHeaders = this.options.config.USE_REAL_IP_HEADER === true;
@@ -354,14 +353,6 @@ export function writeUnhandledNodeError(outgoing: ServerResponse, error: unknown
 
 function normalizeMethod(method: string | undefined): HttpMethod {
     return (method ?? 'GET').toUpperCase() as HttpMethod;
-}
-
-function normalizeIncomingHeaders(headers: IncomingMessage['headers']): Record<string, string | string[]> {
-    const result: Record<string, string | string[]> = Object.create(null);
-    for (const [name, value] of Object.entries(headers)) {
-        if (value !== undefined) Object.defineProperty(result, name, { value, writable: true, enumerable: true, configurable: true });
-    }
-    return result;
 }
 
 function listenServer(server: Server, port: number, host?: string): Promise<void> {
