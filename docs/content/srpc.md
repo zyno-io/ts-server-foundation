@@ -391,6 +391,25 @@ receiver.on('data', chunk => {
 
 Byte stream operations are carried in the SRPC envelope `byteStreamOperation` field. Pending receiver data is bounded and expires if a receiver is never attached.
 
+### Flow Control
+
+Byte streams use credit-based flow control so a slow reader only slows its own stream. Each sender may have at most 256 KiB (`ByteStreamFlowControlWindowBytes`) unacknowledged per stream. The receiver returns window as bytes leave its readable buffer, and the sender pauses (so `write()` returns `false` and `drain` is emitted later) while the window is empty. A receiver that stops reading therefore stalls only its sender; other streams and requests on the connection are unaffected, and the connection is not closed. A sender that ignores its window gets only that stream destroyed.
+
+Flow control is negotiated per connection, so peers that do not support it keep the previous behavior (the receiver aborts a stream once too many bytes are buffered across the connection):
+
+- A client with byte-stream codecs advertises `byte-stream-flow-control` in the `~c` handshake parameter (`cap` for protocols v3 and v4). The capability is covered by HMAC when the connection uses signed credentials.
+- A server that honors it echoes `x-srpc-capabilities: byte-stream-flow-control` in the WebSocket upgrade response.
+- A client that saw the header sends a confirmation frame during the initial handshake, before it can send application requests. The confirmation is a `write` on stream ID 0 with payload `46 43 01 00`. The server enables flow control when it receives that frame.
+- An old client, an old server, or a proxy that strips the response header never reaches that point and the connection keeps legacy behavior.
+
+Server-created streams that start before the confirmation arrives are not flow controlled. Clients therefore do not destroy a stream that exceeds its window; they rely on the client's `maxBufferedBytes` (default 8 MiB) as an aggregate receive cap. The cap is never lower than what the open flow-controlled streams may legitimately hold (one window each, or the amount a pending `read(n)` requested), so slow readers only stall their own stream. Servers enforce the window for client senders, which always start after the confirmation. `MeshSrpcServer` does not negotiate flow control, because relayed client streams use reserved sender IDs that have no local sender to receive credits.
+
+An open flow-controlled receiver supports `read(n)` up to 16 MiB. A larger read destroys the substream with a `RangeError`. Use smaller reads or async iteration for larger transfers.
+
+Set `byteStreamFlowControl: false` in `SrpcClientOptions` or `ISrpcServerOptions` to opt out. Both default to `true`.
+
+On the wire a credit is an ordinary `byteStreamOperation.write` frame whose payload is a four-byte big-endian byte count, sent by the receiver to the stream ID owned by the sender (even IDs on the server, odd IDs on the client). Sender IDs of the opposite parity never carry data, so no protobuf schema change is needed.
+
 Data that arrives before `createReceiver()` is buffered for at most five
 seconds. A pending receiver is limited to 2 MiB, all pending receivers on one
 parent stream share a 2 MiB total limit, and at most 1,024 pending receiver IDs

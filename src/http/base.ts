@@ -24,6 +24,7 @@ import { HttpRouter } from './router';
 import { HttpRequestLogger, type HttpRequestLoggingOptions } from './request-logging';
 import { logDevConsoleAvailable, logServerListening, logStartupDetails } from './startup-logging';
 import { resolveStaticFilesOptions, serveStaticFile, type ResolvedStaticFilesOptions, type StaticFilesOptions } from './static-files';
+import { findAmbiguousRequestPath } from './request-path';
 import { installUpgradeClaimHandling, type HttpUpgradeHandler } from './upgrade';
 
 export interface HttpServerRuntimeOptions<C extends BaseAppConfig = BaseAppConfig> {
@@ -96,6 +97,14 @@ export class HttpServerRuntime<C extends BaseAppConfig = BaseAppConfig> {
         let observedResponse = response;
         let observedError: unknown;
         const runRequest = async () => {
+            if (this.options.config.HTTP_STRICT_REQUEST_PATH !== false) {
+                const ambiguity = findAmbiguousRequestPath(request.url, request.path);
+                if (ambiguity) {
+                    response.writeHead(400, { 'content-type': 'application/json' });
+                    response.end(JSON.stringify({ error: ambiguity }));
+                    return response;
+                }
+            }
             if (handleCorsPreflight(request, response, this.corsOptions)) return response;
             prepareCorsResponseHeaders(request, response, this.corsOptions);
             applyCorsResponseHeaders(request, response, this.corsOptions);
@@ -250,9 +259,8 @@ export class HttpServerRuntime<C extends BaseAppConfig = BaseAppConfig> {
     }
 
     private async handleNodeRequest(incoming: IncomingMessage, outgoing: ServerResponse): Promise<void> {
-        const headers = normalizeIncomingHeaders(incoming.headers);
         const method = normalizeMethod(incoming.method);
-        const request = new HttpRequest(method, incoming.url ?? '/', headers, undefined, incoming);
+        const request = new HttpRequest(method, incoming.url ?? '/', incoming.headers, undefined, incoming);
         request.remoteAddress = incoming.socket.remoteAddress ?? '127.0.0.1';
         request.socket = incoming.socket;
         request.trustProxyHeaders = this.options.config.USE_REAL_IP_HEADER === true;
@@ -345,14 +353,6 @@ export function writeUnhandledNodeError(outgoing: ServerResponse, error: unknown
 
 function normalizeMethod(method: string | undefined): HttpMethod {
     return (method ?? 'GET').toUpperCase() as HttpMethod;
-}
-
-function normalizeIncomingHeaders(headers: IncomingMessage['headers']): Record<string, string | string[]> {
-    const result: Record<string, string | string[]> = {};
-    for (const [name, value] of Object.entries(headers)) {
-        if (value !== undefined) result[name] = value;
-    }
-    return result;
 }
 
 function listenServer(server: Server, port: number, host?: string): Promise<void> {

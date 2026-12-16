@@ -80,6 +80,18 @@ removeUpgrade();
 
 `app.http.getPort()` resolves an explicit or configured listen port before binding. When `listen(0)` asks the operating system for an ephemeral port, read the actual port from `server.address()` as shown above.
 
+## Strict Request Paths
+
+Routing matches the path normalized by the WHATWG URL parser, which treats `\` as `/` and resolves `.` and `..` segments. A reverse proxy in front of the app usually matches the raw path instead, so `/public/..\admin` can pass a `/public` prefix rule and be routed to `/admin`. By default the runtime answers `400` to any request whose raw request-target path:
+
+- contains `\` or an encoded backslash (`%5c`),
+- contains a `.` or `..` segment, including `%2e` spellings, or
+- differs from its normalized path in any way other than percent-encoding case and escaped unreserved characters (for example a leading `//`, or tab/newline characters the URL parser would strip).
+
+Encoded spaces, non-ASCII characters, encoded slashes (`%2f`), trailing slashes, and query strings keep working. The check runs for every request, including CORS preflights and static files, and applies to `app.request()` as well as network requests.
+
+Opt out with `HTTP_STRICT_REQUEST_PATH=false` (or `defaultConfig: { HTTP_STRICT_REQUEST_PATH: false }`) only if the app is never behind a path-matching proxy and must accept such paths.
+
 ## TLS
 
 Set both `HTTP_TLS_CERT_PATH` and `HTTP_TLS_KEY_PATH` to serve HTTPS directly. The certificate file may include its intermediate certificate chain. The server reads both PEM files before binding and refuses to start when either path is missing or the certificate and key do not form a valid secure context.
@@ -102,7 +114,8 @@ Observers run once after every in-memory or Node request, including CORS, static
 The request pipeline is:
 
 ```text
-CORS preflight short circuit
+Strict request-path validation
+  -> CORS preflight short circuit
   -> prepare CORS response headers
   -> static GET handling when no registered route matches
   -> onRouteNotFound workflow and GET/HEAD fallback controller when no route or static file handled the request

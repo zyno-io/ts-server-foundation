@@ -421,12 +421,16 @@ function createHeaderStore(headers: HttpHeaderInput, request: HttpRequest): Http
         Object.assign(store, normalizeHeaders(nextHeaders));
         return request;
     }) as HttpRequestHeaders;
+    // Arrow functions have only two own properties. Clear them and the prototype before storing headers.
+    Reflect.deleteProperty(store, 'name');
+    Reflect.deleteProperty(store, 'length');
+    Object.setPrototypeOf(store, null);
     Object.assign(store, normalizeHeaders(headers));
     return store;
 }
 
 function normalizeHeaders(headers: HttpHeaderInput): Record<string, string> {
-    const normalized: Record<string, string> = {};
+    const normalized: Record<string, string> = Object.create(null);
     for (const [name, value] of Object.entries(headers)) {
         if (value === undefined) continue;
         normalized[name.toLowerCase()] = Array.isArray(value) ? (value[0] ?? '') : String(value);
