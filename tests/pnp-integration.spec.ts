@@ -126,6 +126,8 @@ export declare function receive<T>(value?: import('@zyno-io/ts-server-foundation
                 },
                 devDependencies: {
                     '@types/node': rootPackage.devDependencies['@types/node'],
+                    protoc: rootPackage.devDependencies.protoc,
+                    'ts-proto': rootPackage.devDependencies['ts-proto'],
                     ttsc: rootPackage.devDependencies.ttsc,
                     typescript: rootPackage.devDependencies.typescript
                 },

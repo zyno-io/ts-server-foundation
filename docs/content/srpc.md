@@ -135,7 +135,7 @@ Options:
 | `--use-date`     | Uses `Date` for `google.protobuf.Timestamp`. |
 | `--use-map-type` | Uses `Map` for proto maps.                   |
 
-`PROTOC` can point to a custom `protoc` binary. `ts-proto` must be installed.
+See [Proto Generation](./cli.md#proto-generation) for the generator dev dependencies and how to use a custom `protoc` binary.
 
 ## Server
 

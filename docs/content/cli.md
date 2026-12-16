@@ -209,6 +209,16 @@ Runtime OpenAPI routes and serializer options are documented in [OpenAPI](./open
 
 ## Proto Generation
 
+In the app or workspace that runs generation, install `protoc` and `ts-proto` as dev dependencies.
+
+```bash
+yarn add --dev protoc@^36.2.0 ts-proto@^2.18.3
+```
+
+With Yarn Plug'n'Play, the native compiler needs an executable plugin on disk. `tsf-install` configures this for you. If you set up generation manually, run `yarn unplug --all ts-proto` from the project root.
+
+Apps that consume generated codecs only need the codec runtime, such as `@bufbuild/protobuf`. If upgrading from a TSF version that installed the generators transitively, add the dev dependencies wherever generation runs and commit the updated lockfile.
+
 ```bash
 tsf-gen-proto resources/proto/service.proto src/generated/proto
 tsf-gen-proto resources/proto src/generated/proto --only-types
@@ -222,7 +232,7 @@ The input may be one `.proto` file or a directory. Directory mode generates ever
 | `--use-date`     | Uses `Date` for `google.protobuf.Timestamp`; the default is `useDate=false`. |
 | `--use-map-type` | Uses ES `Map` for protobuf maps; the default is `useMapType=false`.          |
 
-Generation always enables `esModuleInterop` and disables generated service clients because SRPC uses the message codecs directly. The command uses `PROTOC` when set, then the package's `protoc` binary, then a `protoc` executable on `PATH`. It resolves `ts-proto` from the app or TSF package.
+Generation always enables `esModuleInterop` and disables generated service clients because SRPC uses the message codecs directly. The command uses `PROTOC` when set, then the installed `protoc` package, then a `protoc` executable on `PATH`. If you supply your own compiler via `PROTOC` or `PATH`, you only need the `ts-proto` dev dependency.
 
 ## Compiler Installation
 
