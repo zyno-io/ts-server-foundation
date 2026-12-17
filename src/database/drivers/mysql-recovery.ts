@@ -4,6 +4,19 @@ const debug = createDebug('tsf:mysql:recovery');
 // Cover two HAProxy health checks, while trying healthy PXC members quickly.
 const RETRY_DELAYS_MS = [100, 200, 300, 400, ...Array<number>(40).fill(500)];
 const RETRY_BUDGET_MS = 21_000;
+const LOCK_RETRY_DELAYS_MS = [10, 20];
+
+export function isMySQLDeadlockError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) return false;
+    const { code, errno } = error as { code?: unknown; errno?: unknown };
+    return code === 'ER_LOCK_DEADLOCK' || errno === 1213;
+}
+
+export function isMySQLLockWaitTimeoutError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) return false;
+    const { code, errno } = error as { code?: unknown; errno?: unknown };
+    return code === 'ER_LOCK_WAIT_TIMEOUT' || errno === 1205;
+}
 
 export function isWsrepNotReady(error: unknown): boolean {
     if (typeof error !== 'object' || error === null) return false;
@@ -40,19 +53,26 @@ export function isRetryableMySQLAcquisitionError(error: unknown): boolean {
     return isWsrepNotReady(error) || isTransientMySQLConnectionError(error);
 }
 
-export async function retryMySQL<T>(operation: () => Promise<T>, isRetryable: (error: unknown) => boolean): Promise<T> {
+export async function retryMySQL<T>(operation: () => Promise<T>, classifyRetry: (error: unknown) => boolean | 'lock'): Promise<T> {
     const deadline = Date.now() + RETRY_BUDGET_MS;
+    let transportRetries = 0;
+    let lockRetries = 0;
     for (let attempt = 0; ; attempt++) {
         try {
             const result = await operation();
             if (attempt) debug('Recovered after %d retries', attempt);
             return result;
         } catch (error) {
-            const delay = RETRY_DELAYS_MS[attempt];
-            if (delay === undefined || !isRetryable(error) || Date.now() + delay > deadline) throw error;
+            const retry = classifyRetry(error);
+            if (!retry) throw error;
+            // A server lock wait can take longer than the transport recovery window.
+            const lockRetry = retry === 'lock';
+            const delay = lockRetry ? LOCK_RETRY_DELAYS_MS[lockRetries++] : RETRY_DELAYS_MS[transportRetries++];
+            if (delay === undefined || (!lockRetry && Date.now() + delay > deadline)) throw error;
+            const backoff = lockRetry ? Math.floor(delay * (1 + Math.random())) : delay;
             // Do not send intermediate failures (or SQL/bindings) to error reporting.
-            debug('Retrying transient MySQL failure in %dms (attempt %d)', delay, attempt + 1);
-            await new Promise(resolve => setTimeout(resolve, delay));
+            debug('Retrying transient MySQL failure in %dms (attempt %d)', backoff, attempt + 1);
+            await new Promise(resolve => setTimeout(resolve, backoff));
         }
     }
 }

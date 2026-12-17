@@ -12,9 +12,14 @@ export interface QueryResult<T = Record<string, unknown>> {
     executeResult?: ExecuteResult;
 }
 
+export interface DatabaseExecuteOptions {
+    /** Retry MySQL deadlocks and lock wait timeouts up to twice. Enable only for an idempotent autocommit statement. */
+    retryLockErrors?: boolean;
+}
+
 export interface DriverConnection {
     query<T = Record<string, unknown>>(query: RenderedSql): Promise<QueryResult<T>>;
-    execute(query: RenderedSql): Promise<ExecuteResult>;
+    execute(query: RenderedSql, options?: DatabaseExecuteOptions): Promise<ExecuteResult>;
     begin(): Promise<void>;
     commit(): Promise<void>;
     rollback(): Promise<void>;

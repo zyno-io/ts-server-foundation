@@ -1,10 +1,12 @@
 import { createPool, PoolOptions } from 'mysql2/promise';
 
 import type { RenderedSql } from '../sql';
-import type { DatabaseDriver, DriverConnection, ExecuteResult, QueryResult } from '../driver';
+import type { DatabaseDriver, DatabaseExecuteOptions, DriverConnection, ExecuteResult, QueryResult } from '../driver';
 import { registerMySQLCleanup } from './mysql-lifecycle';
 
 import {
+    isMySQLDeadlockError,
+    isMySQLLockWaitTimeoutError,
     isReplayableMySQLRead,
     isSingleMySQLStatement,
     isRetryableMySQLAcquisitionError,
@@ -90,12 +92,14 @@ class MySQLConnection implements DriverConnection {
         return { rows: Array.isArray(rows) ? rows : [] };
     }
 
-    async execute(query: RenderedSql): Promise<ExecuteResult> {
+    async execute(query: RenderedSql, options?: DatabaseExecuteOptions): Promise<ExecuteResult> {
+        const singleStatement = isSingleMySQLStatement(query.sql);
         const [result] = await this.runStatement(
             connection =>
                 connection.execute<{ affectedRows?: number; insertId?: number | string; warningStatus?: number }>(query.sql, query.bindings),
             false,
-            isSingleMySQLStatement(query.sql)
+            singleStatement,
+            singleStatement && options?.retryLockErrors === true
         );
         return {
             affectedRows: Number(result?.affectedRows ?? 0),
@@ -155,11 +159,12 @@ class MySQLConnection implements DriverConnection {
     private runStatement<T>(
         operation: (connection: MySQLConnectionLike) => Promise<T>,
         replayLostResponse = false,
-        replayRejection = true
+        replayRejection = true,
+        replayLockErrors = false
     ): Promise<T> {
         return this.enqueueCommand(() => {
             if (this.deadlockError) throw this.deadlockError;
-            return this.runStatementNow(operation, replayLostResponse, replayRejection);
+            return this.runStatementNow(operation, replayLostResponse, replayRejection, replayLockErrors);
         });
     }
 
@@ -177,15 +182,19 @@ class MySQLConnection implements DriverConnection {
     private async runStatementNow<T>(
         operation: (connection: MySQLConnectionLike) => Promise<T>,
         replayLostResponse = false,
-        replayRejection = true
+        replayRejection = true,
+        replayLockErrors = false
     ): Promise<T> {
         if (this.failure) throw this.failure;
         if (this.released) throw new Error('MySQL connection is released');
         const canReplace = !this.transactional && !this.statementSucceeded;
+        const canReplayLockErrors = canReplace && replayLockErrors;
         let retryable = false;
+        let lockRetryable = false;
         return retryMySQL(
             async () => {
                 retryable = false;
+                lockRetryable = false;
                 if (!this.connection) {
                     try {
                         this.connection = await this.acquire();
@@ -206,7 +215,9 @@ class MySQLConnection implements DriverConnection {
                 } catch (error) {
                     // InnoDB rolled back the whole transaction. Later queued work
                     // would run in autocommit if sent to this connection.
-                    if (this.transactional && isMySQLDeadlockError(error)) this.deadlockError = error;
+                    const deadlock = isMySQLDeadlockError(error);
+                    if (this.transactional && deadlock) this.deadlockError = error;
+                    lockRetryable = sent && canReplayLockErrors && (deadlock || isMySQLLockWaitTimeoutError(error));
                     const disconnected = isTransientMySQLConnectionError(error);
                     const rejected = isWsrepNotReady(error);
                     retryable = canReplace && ((rejected && replayRejection) || (disconnected && (replayLostResponse || !sent)));
@@ -220,19 +231,13 @@ class MySQLConnection implements DriverConnection {
                     throw error;
                 }
             },
-            () => retryable
+            () => (lockRetryable ? 'lock' : retryable)
         );
     }
 }
 
 function isMySQLPoolLike(value: PoolOptions | MySQLPoolLike): value is MySQLPoolLike {
     return typeof (value as MySQLPoolLike).getConnection === 'function' && typeof (value as MySQLPoolLike).end === 'function';
-}
-
-function isMySQLDeadlockError(error: unknown): boolean {
-    if (typeof error !== 'object' || error === null) return false;
-    const { code, errno } = error as { code?: unknown; errno?: unknown };
-    return code === 'ER_LOCK_DEADLOCK' || errno === 1213;
 }
 
 function quoteSavepoint(name: string): string {
