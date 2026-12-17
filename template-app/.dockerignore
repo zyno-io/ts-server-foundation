@@ -1,0 +1,6 @@
+.git
+.env*
+.pnp.*
+.yarn
+dist
+node_modules
