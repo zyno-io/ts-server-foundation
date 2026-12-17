@@ -367,6 +367,11 @@ describe('CLI', () => {
         assert.equal(existsSync(join(target, '.gitignore')), true);
         assert.equal(existsSync(join(target, 'gitignore')), false);
         assert.equal(existsSync(join(target, '.yarn', 'patches')), false);
+        assert.equal(existsSync(join(target, '.dockerignore')), true);
+        const dockerfile = readFileSync(join(target, 'Dockerfile'), 'utf8');
+        assert.match(dockerfile, /workspaces focus --production[\s\S]*prune-pnp-cache/);
+        assert.match(dockerfile, /--experimental-loader=\/app\/\.pnp\.loader\.mjs/);
+        assert.match(readFileSync(join(target, '.yarnrc.yml'), 'utf8'), /^pnpEnableEsmLoader: true$/m);
         assert.equal(existsSync(join(target, 'src', 'controllers', 'Example.controller.ts')), true);
         assert.match(readFileSync(join(target, '.env.development'), 'utf8'), /MYSQL_DATABASE=example_api/);
         const tsconfig = JSON.parse(readFileSync(join(target, 'tsconfig.json'), 'utf8')) as {
