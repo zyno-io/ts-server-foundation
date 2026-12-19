@@ -1328,7 +1328,7 @@ func importTypeReferenceExpr(info *fileInfo, reg *registry, raw string, ctx *typ
 	if !ok {
 		return "", false
 	}
-	if target := resolveImport(info.file.FileName(), spec, reg); target != nil {
+	if target := resolveImport(string(info.file.FileName()), spec, reg); target != nil {
 		if enum, _, _, ok := resolveExportedEnum(target, reg, exportName, map[string]bool{}); ok {
 			return enumTypeExpr(enum, exportName), true
 		}
@@ -1372,7 +1372,7 @@ func externalImportedTypeExpr(ref importRef, typeName string) string {
 func runtimeNamespacePlaceholder(spec string, target *fileInfo) string {
 	targetFile := ""
 	if target != nil && target.file != nil {
-		targetFile = target.file.FileName()
+		targetFile = string(target.file.FileName())
 	}
 	return "__tsf_runtime_namespace__(" + quote(spec) + ", " + quote(targetFile) + ")"
 }
@@ -1380,7 +1380,7 @@ func runtimeNamespacePlaceholder(spec string, target *fileInfo) string {
 func runtimeImportPlaceholder(spec string, exportName string, target *fileInfo) string {
 	targetFile := ""
 	if target != nil && target.file != nil {
-		targetFile = target.file.FileName()
+		targetFile = string(target.file.FileName())
 	}
 	return "__tsf_runtime_import__(" + quote(spec) + ", " + quote(exportName) + ", " + quote(targetFile) + ")"
 }

@@ -38,7 +38,7 @@
         "build:type-compiler": "rm -rf dist/type-compiler && mkdir -p dist/type-compiler && cp -R src/type-compiler/*.cjs src/type-compiler/go dist/type-compiler/"
     },
     "devDependencies": {
-        "typescript": "^7.0.2",
+        "typescript": "^7.1.2",
         "vite": "^8.2.1"
     },
     "peerDependencies": {

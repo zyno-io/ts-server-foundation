@@ -385,7 +385,7 @@ func indexedAliasBody(checker *shimchecker.Checker, node *shimast.Node) *shimast
 
 func indexedTypeReferenceSymbol(checker *shimchecker.Checker, node *shimast.Node) *shimast.Symbol {
 	symbol := checker.GetSymbolAtLocation(node.AsTypeReferenceNode().TypeName)
-	if symbol != nil && symbol.Flags&shimast.SymbolFlagsAlias != 0 {
+	if symbol != nil && shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsAlias != 0 {
 		return shimchecker.Checker_getAliasedSymbol(checker, symbol)
 	}
 	return symbol
@@ -453,8 +453,11 @@ func indexedValueSources(checker *shimchecker.Checker, node *shimast.Node, path 
 }
 
 func indexedPropertyDeclaration(prop *shimast.Symbol) *shimast.Node {
-	if prop != nil && len(prop.Declarations) == 1 {
-		return prop.Declarations[0]
+	if prop != nil {
+		declarations := shimast.SymbolDeclarationsOf(prop)
+		if len(declarations) == 1 {
+			return declarations[0]
+		}
 	}
 	return nil
 }
@@ -582,7 +585,7 @@ func (r *indexedTypeRenderer) renderType(typ *shimchecker.Type, sources []*shima
 	case typ.IsIntersection():
 		return r.intersection(typ.Types(), sources)
 	case flags&shimchecker.TypeFlagsObject != 0:
-		if symbol := typ.Symbol(); symbol != nil && symbol.Name == "Date" && r.defaultLibrarySymbol(symbol) {
+		if symbol := typ.Symbol(); symbol != nil && shimast.SymbolNameOf(symbol) == "Date" && r.defaultLibrarySymbol(symbol) {
 			r.needsDate = true
 			return indexedWireShape{indexedDateExpr, indexedNativeDate}
 		}
@@ -626,19 +629,19 @@ func indexedFiniteNumber(value any) (string, bool) {
 
 func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Node) (indexedWireShape, bool) {
 	symbol := typ.Symbol()
-	if symbol != nil && symbol.Flags&shimast.SymbolFlagsEnumMember != 0 {
+	if symbol != nil && shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsEnumMember != 0 {
 		// A one-member enum and its member can share the same checker type.
 		// Preserve the enum's name when the source actually names the enum.
 		if declaration := r.enumSource(typ, sources); declaration != nil {
 			symbol = declaration
 		}
 	}
-	if symbol == nil || symbol.Flags&shimast.SymbolFlagsEnum == 0 {
+	if symbol == nil || shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsEnum == 0 {
 		return indexedWireShape{}, false
 	}
 	values := []string{}
 	var domain indexedWireKind
-	for _, decl := range symbol.Declarations {
+	for _, decl := range shimast.SymbolDeclarationsOf(symbol) {
 		if decl.Kind != shimast.KindEnumDeclaration {
 			continue
 		}
@@ -662,7 +665,7 @@ func (r *indexedTypeRenderer) enum(typ *shimchecker.Type, sources []*shimast.Nod
 			values = append(values, expr)
 		}
 	}
-	return indexedWireShape{enumTypeExpr(enumInfo{values: values}, symbol.Name), domain}, true
+	return indexedWireShape{enumTypeExpr(enumInfo{values: values}, shimast.SymbolNameOf(symbol)), domain}, true
 }
 
 func (r *indexedTypeRenderer) enumSource(typ *shimchecker.Type, sources []*shimast.Node) *shimast.Symbol {
@@ -676,7 +679,7 @@ func (r *indexedTypeRenderer) enumSource(typ *shimchecker.Type, sources []*shima
 		switch node.Kind {
 		case shimast.KindTypeReference:
 			symbol := indexedTypeReferenceSymbol(r.checker, node)
-			if symbol != nil && symbol.Flags&shimast.SymbolFlagsEnum != 0 && r.checker.GetTypeFromTypeNode(node) == typ {
+			if symbol != nil && shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsEnum != 0 && r.checker.GetTypeFromTypeNode(node) == typ {
 				return symbol
 			}
 			return find(indexedAliasBody(r.checker, node), depth+1)
@@ -812,7 +815,7 @@ func (r *indexedTypeRenderer) phantomBrand(typ *shimchecker.Type) bool {
 	// Only erase a readonly literal __brand on a primitive. Other object
 	// members may carry constraints the primitive metadata cannot represent.
 	properties := r.checker.GetPropertiesOfType(typ)
-	if len(properties) != 1 || properties[0].Name != "__brand" || len(r.checker.GetIndexInfosOfType(typ)) != 0 ||
+	if len(properties) != 1 || shimast.SymbolNameOf(properties[0]) != "__brand" || len(r.checker.GetIndexInfosOfType(typ)) != 0 ||
 		r.checker.TypeHasCallOrConstructSignatures(typ) {
 		return false
 	}
@@ -851,8 +854,8 @@ func (r *indexedTypeRenderer) normalizeUnion(parts []*shimchecker.Type) []*shimc
 		if part.Flags()&shimchecker.TypeFlagsBooleanLiteral != 0 {
 			addGroup(r.checker.GetBooleanType())
 		}
-		if member := part.Symbol(); member != nil && member.Flags&shimast.SymbolFlagsEnumMember != 0 {
-			parent := member.Parent
+		if member := part.Symbol(); member != nil && shimast.SymbolFlagsOf(member)&shimast.SymbolFlagsEnumMember != 0 {
+			parent := shimast.SymbolParentOf(member)
 			if parent != nil && !considered[parent] {
 				considered[parent] = true
 				addGroup(r.checker.GetDeclaredTypeOfSymbol(parent))
@@ -941,12 +944,12 @@ func (r *indexedTypeRenderer) sourceRanks(node *shimast.Node, ranks map[*shimche
 }
 
 func (r *indexedTypeRenderer) defaultLibrarySymbol(symbol *shimast.Symbol) bool {
-	if symbol == nil || r.reg.program == nil || symbol.Flags&(shimast.SymbolFlagsClass|shimast.SymbolFlagsInterface) == 0 {
+	if symbol == nil || r.reg.program == nil || shimast.SymbolFlagsOf(symbol)&(shimast.SymbolFlagsClass|shimast.SymbolFlagsInterface) == 0 {
 		return false
 	}
-	for _, decl := range symbol.Declarations {
+	for _, decl := range shimast.SymbolDeclarationsOf(symbol) {
 		file := shimast.GetSourceFileOfNode(decl)
-		if file != nil && r.reg.program.IsSourceFileDefaultLibrary(file.Path()) {
+		if file != nil && r.reg.program.IsSourceFileDefaultLibrary(shimast.SourceFilePathKey(file)) {
 			return true
 		}
 	}
@@ -962,7 +965,7 @@ func (r *indexedTypeRenderer) markerValue(typ *shimchecker.Type) string {
 
 func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	if alias := typ.Alias(); alias != nil && isIndexedFoundationAlias(alias.Symbol()) {
-		name, args := alias.Symbol().Name, alias.TypeArguments()
+		name, args := shimast.SymbolNameOf(alias.Symbol()), alias.TypeArguments()
 		switch name {
 		case "HasDefault":
 			return typeAnnotationMarker("HasDefault", "tsf:hasDefault", "{kind: 4}"), true
@@ -1002,7 +1005,7 @@ func (r *indexedTypeRenderer) marker(typ *shimchecker.Type) (string, bool) {
 	// Typia tags encode their name and payload as properties of a literal type.
 	// Read those literal values directly, without running the Typia renderer.
 	properties := r.checker.GetPropertiesOfType(typ)
-	if len(properties) != 1 || properties[0].Name != "typia.tag" ||
+	if len(properties) != 1 || shimast.SymbolNameOf(properties[0]) != "typia.tag" ||
 		len(r.checker.GetIndexInfosOfType(typ)) != 0 || r.checker.TypeHasCallOrConstructSignatures(typ) {
 		return "", false
 	}
@@ -1054,7 +1057,8 @@ func (r *indexedTypeRenderer) databaseOptions(typ *shimchecker.Type) string {
 	}
 	fields := []string{}
 	for _, property := range r.checker.GetPropertiesOfType(typ) {
-		if property.Flags&shimast.SymbolFlagsOptional != 0 || !utf8.ValidString(property.Name) || property.Name == "__proto__" {
+		name := shimast.SymbolNameOf(property)
+		if shimast.SymbolFlagsOf(property)&shimast.SymbolFlagsOptional != 0 || !utf8.ValidString(name) || name == "__proto__" {
 			return r.unsupported()
 		}
 		value := r.checker.GetTypeOfSymbol(property)
@@ -1062,13 +1066,13 @@ func (r *indexedTypeRenderer) databaseOptions(typ *shimchecker.Type) string {
 		case value == nil:
 			return r.unsupported()
 		case value.Flags()&shimchecker.TypeFlagsNull != 0:
-			fields = append(fields, quote(property.Name)+": null")
+			fields = append(fields, quote(name)+": null")
 		case value.Flags()&(shimchecker.TypeFlagsStringLiteral|shimchecker.TypeFlagsNumberLiteral|shimchecker.TypeFlagsBooleanLiteral) != 0:
 			literal := value.AsLiteralType().Value()
 			if literal == nil {
 				return r.unsupported()
 			}
-			fields = append(fields, quote(property.Name)+": "+typiaLiteralExpr(literal))
+			fields = append(fields, quote(name)+": "+typiaLiteralExpr(literal))
 		default:
 			return r.unsupported()
 		}
@@ -1085,7 +1089,7 @@ func isIndexedFoundationAlias(symbol *shimast.Symbol) bool {
 	if file == nil {
 		return false
 	}
-	path := filepath.ToSlash(file.FileName())
+	path := filepath.ToSlash(string(file.FileName()))
 	return strings.Contains(path, "/node_modules/"+foundationPackageSpec+"/") ||
 		strings.Contains(path, "/node_modules/"+reflectionPackageSpec+"/")
 }

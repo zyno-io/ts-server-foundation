@@ -237,9 +237,9 @@ describe('type compiler prebuilds', () => {
     it('prepares a downloaded plugin without falling back to a source build', async () => {
         const directory = temporaryDirectory();
         const modules = join(directory, 'node_modules');
-        mkdirSync(join(modules, 'typescript'), { recursive: true });
+        mkdirSync(modules);
         symlinkSync(dirname(require.resolve('ttsc/package.json')), join(modules, 'ttsc'), 'junction');
-        writeFileSync(join(modules, 'typescript', 'package.json'), readFileSync(require.resolve('typescript/package.json')));
+        symlinkSync(dirname(require.resolve('typescript/package.json')), join(modules, 'typescript'), 'junction');
         const reflection = publishedReflection(directory);
         const cache = join(directory, 'ttsc-cache');
         const value = fixture(directory);

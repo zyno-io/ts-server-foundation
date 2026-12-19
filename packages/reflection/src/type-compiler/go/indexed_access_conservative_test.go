@@ -260,7 +260,7 @@ export class Consumer { response!: AccountDetailResponse; }
 `
 	reg := loadIndexedAccessFixture(t, files)
 	for _, info := range reg.orderedFiles() {
-		if filepath.Base(info.file.FileName()) == "service.ts" {
+		if filepath.Base(string(info.file.FileName())) == "service.ts" {
 			decl, ok := chooseInterface(info, "AccountResponse", 0)
 			if !ok || decl.source != "text" {
 				t.Fatal("fixture must use legacy text declarations")

@@ -687,10 +687,14 @@ func checkerPromiseTypeExpr(info *fileInfo, reg *registry, typ *shimchecker.Type
 		return "", false
 	}
 	symbol := typ.Symbol()
-	if symbol == nil || (symbol.Name != "Promise" && symbol.Name != "PromiseLike") || !isTypeScriptLibSymbol(symbol) {
+	if symbol == nil {
 		return "", false
 	}
-	if alias := typ.Alias(); alias != nil && alias.Symbol() != nil && alias.Symbol().Name == "ApiResponse" && len(alias.TypeArguments()) != 0 {
+	name := shimast.SymbolNameOf(symbol)
+	if (name != "Promise" && name != "PromiseLike") || !isTypeScriptLibSymbol(symbol) {
+		return "", false
+	}
+	if alias := typ.Alias(); alias != nil && alias.Symbol() != nil && shimast.SymbolNameOf(alias.Symbol()) == "ApiResponse" && len(alias.TypeArguments()) != 0 {
 		args := alias.TypeArguments()
 		body, ok := checkerAwaitedTypeExpr(info, reg, args[0], pos, depth+1)
 		if !ok {
@@ -714,8 +718,10 @@ func checkerPromiseTypeExpr(info *fileInfo, reg *registry, typ *shimchecker.Type
 	// A named Promise alias keeps its name, as the text path keeps it for an alias written in the
 	// signature. The router and OpenAPI read TSF's response aliases, such as EmptyResponse (204) and
 	// RedirectResponse (302), by this name.
-	if alias := typ.Alias(); alias != nil && alias.Symbol() != nil && alias.Symbol().Name != "" {
-		expr = withTypeName(expr, alias.Symbol().Name)
+	if alias := typ.Alias(); alias != nil && alias.Symbol() != nil {
+		if aliasName := shimast.SymbolNameOf(alias.Symbol()); aliasName != "" {
+			expr = withTypeName(expr, aliasName)
+		}
 	}
 	return expr, true
 }
@@ -730,16 +736,17 @@ func checkerAwaitedTypeExpr(info *fileInfo, reg *registry, typ *shimchecker.Type
 }
 
 func isTypeScriptLibSymbol(symbol *shimast.Symbol) bool {
-	if symbol == nil || len(symbol.Declarations) == 0 {
+	if symbol == nil {
 		return false
 	}
-	for _, declaration := range symbol.Declarations {
+	declarations := shimast.SymbolDeclarationsOf(symbol)
+	for _, declaration := range declarations {
 		file := shimast.GetSourceFileOfNode(declaration)
-		if file == nil || !isTypeScriptLibDeclaration(filepath.ToSlash(file.FileName())) {
+		if file == nil || !isTypeScriptLibDeclaration(filepath.ToSlash(string(file.FileName()))) {
 			return false
 		}
 	}
-	return true
+	return len(declarations) != 0
 }
 
 func preferredWrapperTypeExprForNode(info *fileInfo, reg *registry, raw string, node *shimast.Node, pos int) (string, bool) {
@@ -1054,18 +1061,18 @@ func shouldResolveTypeAlgebraWithChecker(reg *registry, raw string, node *shimas
 	if symbol == nil {
 		return false
 	}
-	if symbol.Flags&shimast.SymbolFlagsAlias != 0 {
+	if shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsAlias != 0 {
 		symbol = shimchecker.Checker_getAliasedSymbol(reg.checker, symbol)
 		if symbol == nil {
 			return false
 		}
 	}
-	for _, declaration := range symbol.Declarations {
+	for _, declaration := range shimast.SymbolDeclarationsOf(symbol) {
 		if declaration == nil || declaration.Kind != shimast.KindTypeAliasDeclaration {
 			continue
 		}
 		file := shimast.GetSourceFileOfNode(declaration)
-		if file == nil || !isTypeScriptLibDeclaration(file.FileName()) {
+		if file == nil || !isTypeScriptLibDeclaration(string(file.FileName())) {
 			continue
 		}
 		body := declaration.AsTypeAliasDeclaration().Type

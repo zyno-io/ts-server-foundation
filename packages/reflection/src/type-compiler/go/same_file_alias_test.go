@@ -119,7 +119,7 @@ export class Consumer {
 	})
 	var entity *fileInfo
 	for _, info := range reg.orderedFiles() {
-		if filepath.Base(info.file.FileName()) == "entity.ts" {
+		if filepath.Base(string(info.file.FileName())) == "entity.ts" {
 			entity = info
 		}
 	}

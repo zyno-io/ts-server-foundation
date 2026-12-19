@@ -29,13 +29,13 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 	}
 	sourceFiles := prog.TSProgram.SourceFiles()
 	for _, file := range sourceFiles {
-		if shouldSkipFile(file.FileName(), cwd) {
+		if shouldSkipFile(string(file.FileName()), cwd) {
 			continue
 		}
 		info := &fileInfo{
 			file:                 file,
-			moduleKey:            moduleKey(file.FileName()),
-			precompute:           shouldPrecomputeFile(file.FileName()),
+			moduleKey:            moduleKey(string(file.FileName())),
+			precompute:           shouldPrecomputeFile(string(file.FileName())),
 			decoratedMethodsOnly: !emitUndecoratedMethods,
 			aliases:              map[string]aliasInfo{},
 			interfaces:           map[string][]interfaceInfo{},
@@ -45,7 +45,7 @@ func collectRegistry(prog *driver.Program, cwd string, emitTypeAliases bool, emi
 			imports:              map[string]importRef{},
 			reexports:            map[string]importRef{},
 		}
-		reg.files[file.FileName()] = info
+		reg.files[string(file.FileName())] = info
 		reg.fileOrder = append(reg.fileOrder, info)
 		reg.byPath[info.moduleKey] = info
 		collectTextDeclarations(info)
@@ -756,7 +756,7 @@ func collectImports(info *fileInfo, reg *registry) {
 	text := info.file.Text()
 	re := regexp.MustCompile(`(?m)import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]`)
 	for _, match := range re.FindAllStringSubmatch(text, -1) {
-		target := resolveImport(info.file.FileName(), match[2], reg)
+		target := resolveImport(string(info.file.FileName()), match[2], reg)
 		source := ""
 		if target != nil {
 			source = target.moduleKey
@@ -782,7 +782,7 @@ func collectReexports(info *fileInfo, reg *registry) {
 	text := info.file.Text()
 	starRe := regexp.MustCompile(`(?m)export\s+\*\s+from\s+['"]([^'"]+)['"]`)
 	for _, match := range starRe.FindAllStringSubmatch(text, -1) {
-		target := resolveImport(info.file.FileName(), match[1], reg)
+		target := resolveImport(string(info.file.FileName()), match[1], reg)
 		if target == nil {
 			continue
 		}
@@ -791,7 +791,7 @@ func collectReexports(info *fileInfo, reg *registry) {
 
 	namedRe := regexp.MustCompile(`(?m)export\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]`)
 	for _, match := range namedRe.FindAllStringSubmatch(text, -1) {
-		target := resolveImport(info.file.FileName(), match[2], reg)
+		target := resolveImport(string(info.file.FileName()), match[2], reg)
 		source := ""
 		if target != nil {
 			source = target.moduleKey
@@ -999,7 +999,7 @@ func metadataCallDetails(reg *registry, call *shimast.CallExpression) (string, i
 		return "", 0, false
 	}
 	source := shimast.GetSourceFileOfNode(declaration)
-	if source == nil || !isReflectionMetadataDeclarationFile(source.FileName()) {
+	if source == nil || !isReflectionMetadataDeclarationFile(string(source.FileName())) {
 		return "", 0, false
 	}
 	name := ""
@@ -1008,7 +1008,7 @@ func metadataCallDetails(reg *registry, call *shimast.CallExpression) (string, i
 	}
 	if name == "" {
 		if typ := reg.checker.GetTypeAtLocation(declaration); typ != nil && typ.Symbol() != nil {
-			name = typ.Symbol().Name
+			name = shimast.SymbolNameOf(typ.Symbol())
 		}
 	}
 	switch name {

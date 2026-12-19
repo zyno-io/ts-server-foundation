@@ -194,7 +194,7 @@ export type Alias = { a: string };
 	reg := collectRegistry(program, root, true, true)
 	var info *fileInfo
 	for _, candidate := range reg.files {
-		if candidate != nil && candidate.file != nil && filepath.Base(candidate.file.FileName()) == "docs.ts" {
+		if candidate != nil && candidate.file != nil && filepath.Base(string(candidate.file.FileName())) == "docs.ts" {
 			info = candidate
 		}
 	}
@@ -364,7 +364,7 @@ func loadJsDocProbe(t *testing.T, source string) (*fileInfo, *registry) {
 	t.Cleanup(func() { _ = program.Close() })
 	reg := collectRegistry(program, root, true, true)
 	for _, candidate := range reg.files {
-		if candidate != nil && candidate.file != nil && filepath.Base(candidate.file.FileName()) == "probe.ts" {
+		if candidate != nil && candidate.file != nil && filepath.Base(string(candidate.file.FileName())) == "probe.ts" {
 			return candidate, reg
 		}
 	}
