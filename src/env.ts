@@ -3,6 +3,7 @@ export interface EnvObject {
     NODE_ENV?: string;
     NODE_TEST_CONTEXT?: string;
     TZ?: string;
+    TSF_PROCESS_MANAGER?: string;
 
     DEVCONSOLE_ENABLED?: string;
     PORT?: string;

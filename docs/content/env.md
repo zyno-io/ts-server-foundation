@@ -118,3 +118,13 @@ The runtime recognizes these built-in config and environment keys. Most are refl
 - tests and tooling: `TEST_KEEP_DB`, `TEST_RUN_TS`, `TSF_TEST_*`, `PROTOC`
 
 See [Configuration](./configuration.md) for the value-level config reference.
+
+## Emergency Code Replacement
+
+| Environment variable  | Default | Description                                                                                                |
+| --------------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
+| `TSF_PROCESS_MANAGER` | Off     | Set to `1` or `true` when launching `node . server:start` to run the server in a supervised child process. |
+
+After uploading replacement code, send `kill -HUP <manager-pid>` to the manager PID printed at startup. The manager asks the child to stop with `SIGTERM`, waits for it to exit, then starts a fresh child that loads the replacement files. Any unexpected exit triggers another attempt after one second. `SIGTERM` or `SIGINT` sent to the manager shuts down the child and manager.
+
+The app template starts the manager before importing application code or initializing telemetry. For an existing entrypoint, call `startProcessManager()` from `@zyno-io/ts-server-foundation/process-manager` before those steps and run the usual bootstrap only when it returns `undefined`. Without the early call, `app.run()` starts supervision when it reaches the built-in `server:start` command.
