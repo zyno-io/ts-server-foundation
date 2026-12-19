@@ -17,6 +17,7 @@ export interface EnvObject {
     MYSQL_CONNECTION_LIMIT?: string;
     MYSQL_MIN_IDLE_CONNECTIONS?: string;
     MYSQL_IDLE_TIMEOUT_SECONDS?: string;
+    MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL?: string;
 
     PG_HOST?: string;
     PG_PORT?: string;

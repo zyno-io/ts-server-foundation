@@ -81,16 +81,17 @@ const app = createApp({
 
 ### MySQL
 
-| Variable                     | Type     | Default                           |
-| ---------------------------- | -------- | --------------------------------- |
-| `MYSQL_HOST`                 | `string` | unset                             |
-| `MYSQL_PORT`                 | `number` | unset                             |
-| `MYSQL_USER`                 | `string` | unset                             |
-| `MYSQL_PASSWORD_SECRET`      | `string` | unset                             |
-| `MYSQL_DATABASE`             | `string` | unset                             |
-| `MYSQL_CONNECTION_LIMIT`     | `number` | 10 production, 5 development/test |
-| `MYSQL_MIN_IDLE_CONNECTIONS` | `number` | unset                             |
-| `MYSQL_IDLE_TIMEOUT_SECONDS` | `number` | 60 production, 5 development/test |
+| Variable                           | Type      | Default                              |
+| ---------------------------------- | --------- | ------------------------------------ |
+| `MYSQL_HOST`                       | `string`  | unset                                |
+| `MYSQL_PORT`                       | `number`  | unset                                |
+| `MYSQL_USER`                       | `string`  | unset                                |
+| `MYSQL_PASSWORD_SECRET`            | `string`  | unset                                |
+| `MYSQL_DATABASE`                   | `string`  | unset                                |
+| `MYSQL_CONNECTION_LIMIT`           | `number`  | 10 production, 5 development/test    |
+| `MYSQL_MIN_IDLE_CONNECTIONS`       | `number`  | unset                                |
+| `MYSQL_IDLE_TIMEOUT_SECONDS`       | `number`  | 60 production, 5 development/test    |
+| `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL` | `boolean` | disabled for apps; enabled for tests | Allow mysql2 to retrieve the server RSA key over an unencrypted TCP connection. Tests enable this by default. Set to `1`, `true`, or `yes` to opt in for an app. Prefer TLS or a Unix socket where available. |
 
 ### PostgreSQL
 

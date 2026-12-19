@@ -17,6 +17,7 @@ import {
     type PgPoolLike
 } from './drivers';
 import type { EntityClass } from './metadata';
+import { isMySQLPublicKeyRetrievalEnabled } from './mysql-public-key-retrieval';
 
 export type DatabaseDialect = 'mysql' | 'postgres';
 
@@ -118,6 +119,7 @@ function resolveMySQLInput(config: MySQLDatabaseConfig | MySQLPoolLike): {
             waitForConnections: true,
             connectionLimit: appConfig.MYSQL_CONNECTION_LIMIT ?? (production ? 10 : 5),
             idleTimeout: (appConfig.MYSQL_IDLE_TIMEOUT_SECONDS ?? (production ? 60 : 5)) * 1000,
+            allowPublicKeyRetrieval: isMySQLPublicKeyRetrievalEnabled(appConfig.APP_ENV),
             ...poolConfig,
             ...(testDatabaseName ? { database: testDatabaseName } : {})
         },

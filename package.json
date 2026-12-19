@@ -113,7 +113,7 @@
         "file-type": "^22.2.0",
         "google-libphonenumber": "^3.2.46",
         "ioredis": "^6.0.0",
-        "mysql2": "^3.24.6",
+        "mysql2": "^3.26.0",
         "nodemailer": "^10.2.1",
         "opentelemetry-node-metrics": "^3.0.0",
         "patch-package": "^8.0.1",
