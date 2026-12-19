@@ -62,6 +62,7 @@ import {
 import { executeMigrationCommand, parseMigrationCommandOptions, type MigrationEntrypointCommand } from './migrations-entrypoint';
 import { getCommandMetadata } from './commands';
 import { setCurrentApp } from './current';
+import { startProcessManager } from './process-manager';
 
 export { getCurrentApp, setCurrentApp } from './current';
 
@@ -384,6 +385,8 @@ export class App<C extends BaseAppConfig = BaseAppConfig> {
     async run(port?: number, host?: string): Promise<void> {
         try {
             if (await this.runEntrypointCommand(process.argv.slice(2))) return;
+            const manager = startProcessManager();
+            if (manager) return await manager;
             await this.http.listen(port, host);
         } catch (error) {
             process.exitCode = 1;

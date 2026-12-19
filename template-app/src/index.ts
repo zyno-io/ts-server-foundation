@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 
-require('@zyno-io/ts-server-foundation/otel').init();
+const { startProcessManager } = require('@zyno-io/ts-server-foundation/process-manager');
 
-const { app } = require('./app');
+if (!startProcessManager()) {
+    require('@zyno-io/ts-server-foundation/otel').init();
 
-app.run();
+    const { app } = require('./app');
+
+    app.run();
+}

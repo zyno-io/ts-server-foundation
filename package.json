@@ -51,6 +51,11 @@
             "require": "./dist/src/reflection/compact-metadata.js"
         },
         "./type-compiler": "./dist/src/type-compiler/index.cjs",
+        "./process-manager": {
+            "types": "./dist/src/app/process-manager.d.ts",
+            "import": "./dist/src/app/process-manager.js",
+            "require": "./dist/src/app/process-manager.js"
+        },
         "./otel": {
             "types": "./dist/src/telemetry/otel/index.d.ts",
             "import": "./dist/src/telemetry/otel/index.js",
