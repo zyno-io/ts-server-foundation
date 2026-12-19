@@ -20,7 +20,7 @@ function temporaryDirectory(): string {
     return directory;
 }
 
-function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): void {
+function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = {}): string {
     const result = spawnSync(command, args, {
         cwd,
         encoding: 'utf8',
@@ -30,6 +30,7 @@ function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEn
         timeout: 180_000
     });
     assert.equal(result.status, 0, `${command} ${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+    return result.stdout;
 }
 
 describe('packed Yarn PnP consumer', () => {
@@ -221,6 +222,7 @@ void verify().catch(error => {
         assert.equal(installedPackage.dependenciesMeta?.[`@ttsc/${process.platform}-${process.arch}`]?.unplugged, true);
         assert.doesNotMatch(readFileSync(join(consumer, '.yarnrc.yml'), 'utf8'), /@sentry\/node/);
         run('yarn', ['install'], consumer, { YARN_ENABLE_NETWORK: 'false' });
+        assert.ok(run('yarn', ['ttsc', '--version'], consumer).includes(`ttsc ${rootPackage.devDependencies.ttsc}`));
         run('yarn', ['ttsc', '-p', 'tsconfig.json'], consumer, { TSF_TYPE_COMPILER_PREBUILT: '0' });
         run('yarn', ['node', './dist/src/index.js'], consumer);
         run('yarn', ['tsf-gen-proto', 'schema.proto', 'generated'], consumer);

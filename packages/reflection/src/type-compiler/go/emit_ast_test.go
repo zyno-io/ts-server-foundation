@@ -10,6 +10,7 @@ import (
 	shimcore "github.com/microsoft/typescript-go/shim/core"
 	shimparser "github.com/microsoft/typescript-go/shim/parser"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
+	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 )
 
 func TestExpressionTemplateParsesStructuredMetadata(t *testing.T) {
@@ -120,7 +121,7 @@ func TestMetadataTransformMatchesExactCallPosition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := emissionPlans{file.FileName(): {
+	plans := emissionPlans{string(file.FileName()): {
 		calls: map[int]callEmissionPlan{
 			calls[1].Pos(): {metadataArgIndex: 0, metadata: template},
 		},
@@ -156,7 +157,7 @@ func TestClassMetadataTransformMaterializesOneSharedObject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := emissionPlans{file.FileName(): {
+	plans := emissionPlans{string(file.FileName()): {
 		calls: map[int]callEmissionPlan{},
 		classes: map[int]classEmissionPlan{
 			classes[0].Pos(): {name: "Model", metadata: template},
@@ -178,7 +179,7 @@ func TestPureJSONAliasMetadataDoesNotLoadTheRuntimeDecoder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := emissionPlans{file.FileName(): {
+	plans := emissionPlans{string(file.FileName()): {
 		calls:    map[int]callEmissionPlan{},
 		classes:  map[int]classEmissionPlan{},
 		aliases:  &template,
@@ -203,7 +204,7 @@ func TestAliasMetadataWithRuntimeValuesStillLoadsTheRuntimeDecoder(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := emissionPlans{file.FileName(): {
+	plans := emissionPlans{string(file.FileName()): {
 		calls:    map[int]callEmissionPlan{},
 		classes:  map[int]classEmissionPlan{},
 		aliases:  &template,
@@ -295,7 +296,7 @@ func TestCompactMetadataHidesGeneratedObjectFromBuiltinTransforms(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := emissionPlans{file.FileName(): {
+	plans := emissionPlans{string(file.FileName()): {
 		calls:                map[int]callEmissionPlan{},
 		classes:              map[int]classEmissionPlan{},
 		metadataTypes:        []expressionTemplate{template},
@@ -450,14 +451,14 @@ func TestAliasMetadataUsesOwnerRecipesForReexports(t *testing.T) {
 	barrelFile := parseTestSourceFile(t, "/project/barrel.ts", `export * from "./origin"`)
 	origin := &fileInfo{
 		file:       originFile,
-		moduleKey:  moduleKey(originFile.FileName()),
+		moduleKey:  moduleKey(string(originFile.FileName())),
 		aliases:    map[string]aliasInfo{"Shared": {body: `{ value: string }`, exported: true}},
 		interfaces: map[string][]interfaceInfo{},
 		reexports:  map[string]importRef{},
 	}
 	barrel := &fileInfo{
 		file:       barrelFile,
-		moduleKey:  moduleKey(barrelFile.FileName()),
+		moduleKey:  moduleKey(string(barrelFile.FileName())),
 		aliases:    map[string]aliasInfo{},
 		interfaces: map[string][]interfaceInfo{},
 		reexports:  map[string]importRef{},
@@ -475,14 +476,14 @@ func TestAliasMetadataExpandsDeclarationOnlyReexportBoundary(t *testing.T) {
 	barrelFile := parseTestSourceFile(t, "/project/barrel.ts", `export * from "external-package"`)
 	origin := &fileInfo{
 		file:       originFile,
-		moduleKey:  moduleKey(originFile.FileName()),
+		moduleKey:  moduleKey(string(originFile.FileName())),
 		aliases:    map[string]aliasInfo{"Shared": {body: `{ value: string }`, exported: true}},
 		interfaces: map[string][]interfaceInfo{},
 		reexports:  map[string]importRef{},
 	}
 	barrel := &fileInfo{
 		file:       barrelFile,
-		moduleKey:  moduleKey(barrelFile.FileName()),
+		moduleKey:  moduleKey(string(barrelFile.FileName())),
 		aliases:    map[string]aliasInfo{},
 		interfaces: map[string][]interfaceInfo{},
 		reexports:  map[string]importRef{},
@@ -600,7 +601,7 @@ func TestPrecomputeSkipsAmbientClasses(t *testing.T) {
 	runtimeClass := &classInfo{properties: []propertyInfo{{typeText: "string"}}}
 	info := &fileInfo{
 		file:       file,
-		moduleKey:  moduleKey(file.FileName()),
+		moduleKey:  moduleKey(string(file.FileName())),
 		precompute: true,
 		aliases:    map[string]aliasInfo{},
 		interfaces: map[string][]interfaceInfo{},
@@ -610,7 +611,7 @@ func TestPrecomputeSkipsAmbientClasses(t *testing.T) {
 		reexports:  map[string]importRef{},
 	}
 	reg := &registry{
-		files:         map[string]*fileInfo{file.FileName(): info},
+		files:         map[string]*fileInfo{string(file.FileName()): info},
 		byPath:        map[string]*fileInfo{info.moduleKey: info},
 		typiaCache:    map[typiaCacheKey]string{},
 		typiaFailures: map[*shimchecker.Type]bool{},
@@ -631,7 +632,7 @@ func TestPrecomputeSkipsAmbientClasses(t *testing.T) {
 func parseTestSourceFile(t *testing.T, fileName string, source string) *shimast.SourceFile {
 	t.Helper()
 	file := shimparser.ParseSourceFile(
-		shimast.SourceFileParseOptions{FileName: filepath.ToSlash(fileName)},
+		shimast.SourceFileParseOptions{FileName: shimtspath.RootedFilePath(filepath.ToSlash(fileName))},
 		source,
 		shimcore.ScriptKindTS,
 	)

@@ -204,7 +204,7 @@ func resolveExportedInterface(info *fileInfo, reg *registry, name string, seen m
 
 func moduleSpecifierForFiles(from *fileInfo, to *fileInfo) string {
 	if from != nil && from.file != nil && to != nil && to.file != nil {
-		return moduleSpecifier(from.file.FileName(), to.file.FileName())
+		return moduleSpecifier(string(from.file.FileName()), string(to.file.FileName()))
 	}
 	if to != nil {
 		return to.moduleKey

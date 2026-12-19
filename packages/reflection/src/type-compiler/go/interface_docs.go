@@ -162,12 +162,17 @@ func (r *interfaceDocRecovery) importsInterface(node, declaration *shimast.Node)
 		return false
 	}
 	symbol := r.checker.GetSymbolAtLocation(node.Name())
-	if symbol == nil || symbol.Flags&shimast.SymbolFlagsAlias == 0 ||
-		len(symbol.Declarations) != 1 || symbol.Declarations[0] != node {
+	if symbol == nil || shimast.SymbolFlagsOf(symbol)&shimast.SymbolFlagsAlias == 0 ||
+		!hasOnlySymbolDeclaration(symbol, node) {
 		return false
 	}
 	target := shimchecker.Checker_getAliasedSymbol(r.checker, symbol)
-	return target != nil && len(target.Declarations) == 1 && target.Declarations[0] == declaration
+	return target != nil && hasOnlySymbolDeclaration(target, declaration)
+}
+
+func hasOnlySymbolDeclaration(symbol *shimast.Symbol, node *shimast.Node) bool {
+	declarations := shimast.SymbolDeclarationsOf(symbol)
+	return len(declarations) == 1 && declarations[0] == node
 }
 
 func (r *interfaceDocRecovery) indexProgram() {

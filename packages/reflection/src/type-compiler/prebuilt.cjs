@@ -151,14 +151,28 @@ function resolveTtscBuild(projectRoot, source) {
 
     const { ttscVersion, typescriptVersion } = resolveToolchainVersions(projectRoot);
     const goBinary = resolveGoBinary(ttscRoot, internalsPath);
+    let env = process.env;
+    let overlayDirs;
+    const compilerTargetPath = path.join(sourceInternalsRoot, 'CompilerTarget.js');
+    if (fs.existsSync(compilerTargetPath)) {
+        const { CompilerTarget } = require(compilerTargetPath);
+        const { SourcePluginWorkspace } = require(path.join(sourceInternalsRoot, 'SourcePluginWorkspace.js'));
+        const { line } = CompilerTarget.lineOf(typescriptVersion);
+        env = CompilerTarget.buildEnv(env, line, projectRoot);
+        overlayDirs = SourcePluginWorkspace.findTtscOverlayDirs(line);
+    } else {
+        overlayDirs = findTtscOverlayDirs(ttscRoot);
+    }
     const cacheKey = computeCacheKey({
         dir: source,
         entry: '.',
         // ttsc 0.34 keys executable source plugins by their package ownership.
         // Earlier cache helpers ignore this additional input.
         packageOwnership: [{ entry: '.', kind: 'executable' }],
+        env,
         goBinary,
-        overlayDirs: findTtscOverlayDirs(ttscRoot),
+        overlayDirs,
+        projectRoot,
         ttscVersion,
         tsgoVersion: typescriptVersion
     });
@@ -288,9 +302,11 @@ function isPublishedReleaseVersion(version) {
 }
 
 function hasCustomGoBuildEnvironment() {
-    if (process.env.TTSC_GO_BINARY) return true;
+    if (process.env.TTSC_GO_BINARY || process.env.TTSC_TSGO_BINARY || process.env.TTSC_TSGO_SOURCE) return true;
     return customGoEnvironmentKeys.some(key => {
         const value = process.env[key];
+        // ttsc passes this build tag to the descriptor for TypeScript 7.1.
+        if (key === 'GOFLAGS' && value === '-tags=ttsc_typescript_7_1') return false;
         return value !== undefined && value !== '' && !(key === 'CGO_ENABLED' && value === '0');
     });
 }

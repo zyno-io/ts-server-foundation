@@ -211,7 +211,7 @@ func TestIndexedAccessWideTupleIndexesAnnotationOnce(t *testing.T) {
 		t.Fatalf("annotation index has %d of %d entries", len(index), size)
 	}
 	file := shimast.GetSourceFileOfNode(prop.typeNode)
-	if got := internalTypeExprForNode(reg.files[file.FileName()], reg, prop.typeText, prop.typeNode, 0); got != prop.metadataText {
+	if got := internalTypeExprForNode(reg.files[string(file.FileName())], reg, prop.typeText, prop.typeNode, 0); got != prop.metadataText {
 		t.Fatal("the cached pass changed the tuple metadata")
 	}
 }

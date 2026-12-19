@@ -44,7 +44,7 @@ func (registry *astImportRegistry) canBindIndexedDate() bool {
 
 func hasVisibleGlobalThisBinding(site *shimast.Node) bool {
 	for node := site; node != nil; node = node.Parent {
-		if symbol := node.Locals()["globalThis"]; symbol != nil && symbol.Flags&(shimast.SymbolFlagsValue|shimast.SymbolFlagsAlias) != 0 {
+		if symbol := node.Locals()["globalThis"]; symbol != nil && shimast.SymbolFlagsOf(symbol)&(shimast.SymbolFlagsValue|shimast.SymbolFlagsAlias) != 0 {
 			return true
 		}
 		switch node.Kind {
@@ -76,7 +76,7 @@ func newAstImportRegistry(ec *shimprinter.EmitContext, sourceFile *shimast.Sourc
 
 func (registry *astImportRegistry) resolvedSpecifier(spec string, targetFile string) string {
 	if targetFile != "" && registry.sourceFile != nil {
-		return moduleSpecifierForOutput(registry.sourceFile.FileName(), targetFile, !registry.commonJS)
+		return moduleSpecifierForOutput(string(registry.sourceFile.FileName()), targetFile, !registry.commonJS)
 	}
 	if strings.HasPrefix(spec, ".") {
 		ext := strings.ToLower(filepath.Ext(spec))
@@ -274,7 +274,7 @@ func metadataTransform(plans emissionPlans) driver.PluginTransform {
 		if sourceFile == nil || sourceFile.IsDeclarationFile {
 			return sourceFile
 		}
-		plan := plans[sourceFile.FileName()]
+		plan := plans[string(sourceFile.FileName())]
 		if plan == nil {
 			return sourceFile
 		}

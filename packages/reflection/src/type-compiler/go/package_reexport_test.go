@@ -74,7 +74,7 @@ export class ExportController {
 	reg := collectRegistry(program, root, true, true)
 	var info *fileInfo
 	for _, candidate := range reg.orderedFiles() {
-		if filepath.Base(candidate.file.FileName()) == "controller.ts" {
+		if filepath.Base(string(candidate.file.FileName())) == "controller.ts" {
 			info = candidate
 		}
 	}

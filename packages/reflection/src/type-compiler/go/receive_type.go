@@ -158,7 +158,7 @@ func receiveTypeFunctionCandidates(info *fileInfo, reg *registry) map[string][]f
 			}
 			continue
 		}
-		if receive := externalReceiveTypeFunctionInfos(info.file.FileName(), ref.spec, ref.exportName, reg); len(receive) > 0 {
+		if receive := externalReceiveTypeFunctionInfos(string(info.file.FileName()), ref.spec, ref.exportName, reg); len(receive) > 0 {
 			out[localName] = append(out[localName], receive...)
 		}
 	}
