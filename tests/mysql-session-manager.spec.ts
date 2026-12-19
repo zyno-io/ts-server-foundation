@@ -484,7 +484,8 @@ async function startManager(config: MySQLDatabaseConfig, testName: string, poolS
             host: config.host,
             port: config.port,
             user: config.user,
-            password: config.password
+            password: config.password,
+            allowPublicKeyRetrieval: true
         }
     });
     await manager.start();
@@ -554,7 +555,8 @@ async function databaseExists(config: MySQLDatabaseConfig, databaseName: string)
             user: config.user,
             password: config.password,
             database: 'mysql',
-            connectionLimit: 1
+            connectionLimit: 1,
+            allowPublicKeyRetrieval: true
         })
     );
     try {
@@ -586,6 +588,7 @@ function readMySQLConfig(): MySQLDatabaseConfig | undefined {
         user: process.env.MYSQL_USER,
         password: process.env.MYSQL_PASSWORD_SECRET,
         database: process.env.MYSQL_DATABASE,
-        connectionLimit: 2
+        connectionLimit: 2,
+        allowPublicKeyRetrieval: true
     };
 }

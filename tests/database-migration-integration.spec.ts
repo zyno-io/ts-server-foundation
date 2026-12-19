@@ -195,7 +195,8 @@ function readMySQLConfig(): MySQLDatabaseConfig | undefined {
         user: process.env.MYSQL_USER,
         password: process.env.MYSQL_PASSWORD_SECRET,
         database: process.env.MYSQL_DATABASE,
-        connectionLimit: 2
+        connectionLimit: 2,
+        allowPublicKeyRetrieval: true
     };
 }
 
