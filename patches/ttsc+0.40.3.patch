@@ -1,0 +1,14 @@
+diff --git a/node_modules/ttsc/lib/launcher/internal/runtime/RuntimeFilesystem.js b/node_modules/ttsc/lib/launcher/internal/runtime/RuntimeFilesystem.js
+--- a/node_modules/ttsc/lib/launcher/internal/runtime/RuntimeFilesystem.js
++++ b/node_modules/ttsc/lib/launcher/internal/runtime/RuntimeFilesystem.js
+@@ -45,7 +45,9 @@
+     function realpathWitness(file) {
+         if (process.platform === "win32")
+             return node_fs_1.default.realpathSync.native(file);
+-        return nativePathWitness(node_fs_1.default.realpathSync.native(file, { encoding: "buffer" }));
++        const physical = node_fs_1.default.realpathSync.native(file, { encoding: "buffer" });
++        // Yarn Plug'n'Play can return a string despite the requested encoding.
++        return typeof physical === "string" ? physical : nativePathWitness(physical);
+     }
+     RuntimeFilesystem.realpathWitness = realpathWitness;
+     /**

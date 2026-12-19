@@ -10,6 +10,7 @@ import (
 	shimcore "github.com/microsoft/typescript-go/shim/core"
 	shimparser "github.com/microsoft/typescript-go/shim/parser"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
+	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 )
 
 const (
@@ -31,7 +32,7 @@ func parseExpressionTemplate(source string) (expressionTemplate, error) {
 	}
 	fileName := filepath.ToSlash(filepath.Join(os.TempDir(), "tsf-generated-metadata-expression.ts"))
 	file := shimparser.ParseSourceFile(
-		shimast.SourceFileParseOptions{FileName: fileName},
+		shimast.SourceFileParseOptions{FileName: shimtspath.RootedFilePath(fileName)},
 		"("+source+");",
 		shimcore.ScriptKindTS,
 	)

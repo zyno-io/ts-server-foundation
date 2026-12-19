@@ -66,7 +66,7 @@ func TestExportedTypeAlgebraAliasesUseCheckerMetadata(t *testing.T) {
 	reg := collectRegistry(program, root, true, true)
 	var info *fileInfo
 	for _, candidate := range reg.files {
-		if candidate != nil && candidate.file != nil && filepath.Base(candidate.file.FileName()) == "aliases.ts" {
+		if candidate != nil && candidate.file != nil && filepath.Base(string(candidate.file.FileName())) == "aliases.ts" {
 			info = candidate
 			break
 		}
@@ -446,7 +446,7 @@ func TestCollectRegistryHandlesReceiveTypeCallsToComputedMethods(t *testing.T) {
 	reg := collectRegistry(program, root, true, true)
 	var info *fileInfo
 	for _, candidate := range reg.files {
-		if candidate != nil && candidate.file != nil && filepath.Base(candidate.file.FileName()) == "source.ts" {
+		if candidate != nil && candidate.file != nil && filepath.Base(string(candidate.file.FileName())) == "source.ts" {
 			info = candidate
 			break
 		}

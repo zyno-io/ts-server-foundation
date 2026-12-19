@@ -191,7 +191,7 @@ func indexedAccessSurfaces(t *testing.T, reg *registry) map[string]map[string]st
 	}
 	var consumer *fileInfo
 	for _, info := range reg.orderedFiles() {
-		if filepath.Base(info.file.FileName()) == "consumer.ts" {
+		if filepath.Base(string(info.file.FileName())) == "consumer.ts" {
 			consumer = info
 		}
 	}

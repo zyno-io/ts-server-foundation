@@ -221,14 +221,14 @@ func buildEmissionPlansOnce(reg *registry, program *driver.Program, emitTypeAlia
 			if requirement := metadataRuntimeRequirement(plan); requirement != "" {
 				return nil, fmt.Errorf(
 					"%s: %s requires %s, but emitMetadataRuntimeImport is false",
-					info.file.FileName(),
+					string(info.file.FileName()),
 					requirement,
 					compactMetadataRuntimeSpec,
 				)
 			}
 		}
 		if len(plan.calls) != 0 || len(plan.classes) != 0 || plan.aliases != nil {
-			plans[info.file.FileName()] = plan
+			plans[string(info.file.FileName())] = plan
 		}
 	}
 	return plans, nil
@@ -262,7 +262,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 			inlinePureJSON,
 		)
 		if len(encoding.serialized) > maxCompactMetadataPayloadBytes {
-			return compactMetadataSizeError{info.file.FileName(), surface, key, len(encoding.serialized)}
+			return compactMetadataSizeError{string(info.file.FileName()), surface, key, len(encoding.serialized)}
 		}
 		return nil
 	}
@@ -309,7 +309,7 @@ func validateCompactMetadataSizes(info *fileInfo, plan *fileEmissionPlan) error 
 			false,
 		)
 		if len(encoding.serialized) > maxCompactMetadataPayloadBytes {
-			return compactMetadataSizeError{info.file.FileName(), "shared type registry", "shared type registry", len(encoding.serialized)}
+			return compactMetadataSizeError{string(info.file.FileName()), "shared type registry", "shared type registry", len(encoding.serialized)}
 		}
 	}
 	return nil
@@ -452,7 +452,7 @@ func emittedMetadataOwnerSpecifier(info *fileInfo, target *fileInfo, spec string
 	// Use an explicit runtime file rather than syntactically appending `.js` to
 	// the source specifier. The latter turns `./directory` into a nonexistent
 	// `./directory.js` instead of the emitted `./directory/index.js`.
-	return moduleSpecifierForOutput(info.file.FileName(), target.file.FileName(), true)
+	return moduleSpecifierForOutput(string(info.file.FileName()), string(target.file.FileName()), true)
 }
 
 func exportedTypeMetadataExists(info *fileInfo, reg *registry, name string) bool {
