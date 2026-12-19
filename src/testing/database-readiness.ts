@@ -83,6 +83,7 @@ async function probeTestDatabase(adapter: DatabaseDialect, config: BaseAppConfig
             user: config.MYSQL_USER,
             password: config.MYSQL_PASSWORD_SECRET,
             database: 'mysql',
+            allowPublicKeyRetrieval: true,
             connectTimeout: 1_000
         });
         try {

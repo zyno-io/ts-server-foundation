@@ -1039,6 +1039,7 @@ function createCleanupAdminDatabase(adapter: TestDbAdapter): BaseDatabase {
             user: Env.MYSQL_USER,
             password: Env.MYSQL_PASSWORD_SECRET,
             database: 'mysql',
+            allowPublicKeyRetrieval: true,
             connectionLimit: 1
         })
     );

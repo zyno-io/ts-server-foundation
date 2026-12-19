@@ -20,7 +20,8 @@ async function main(): Promise<void> {
             host: Env.MYSQL_HOST,
             port: Env.MYSQL_PORT ? Number(Env.MYSQL_PORT) : 3306,
             user: Env.MYSQL_USER,
-            password: Env.MYSQL_PASSWORD_SECRET
+            password: Env.MYSQL_PASSWORD_SECRET,
+            allowPublicKeyRetrieval: true
         }
     });
 

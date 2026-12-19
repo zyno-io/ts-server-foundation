@@ -118,6 +118,7 @@ function resolveMySQLInput(config: MySQLDatabaseConfig | MySQLPoolLike): {
             waitForConnections: true,
             connectionLimit: appConfig.MYSQL_CONNECTION_LIMIT ?? (production ? 10 : 5),
             idleTimeout: (appConfig.MYSQL_IDLE_TIMEOUT_SECONDS ?? (production ? 60 : 5)) * 1000,
+            allowPublicKeyRetrieval: appConfig.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL ?? appConfig.APP_ENV === 'test',
             ...poolConfig,
             ...(testDatabaseName ? { database: testDatabaseName } : {})
         },
