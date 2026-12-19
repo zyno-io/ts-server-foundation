@@ -91,7 +91,7 @@ const app = createApp({
 | `MYSQL_CONNECTION_LIMIT`           | `number`  | 10 production, 5 development/test    |
 | `MYSQL_MIN_IDLE_CONNECTIONS`       | `number`  | unset                                |
 | `MYSQL_IDLE_TIMEOUT_SECONDS`       | `number`  | 60 production, 5 development/test    |
-| `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL` | `boolean` | disabled for apps; enabled for tests | Allow mysql2 to retrieve the server RSA key over an unencrypted TCP connection. Tests enable this by default. Set to `1`, `true`, or `yes` to opt in for an app. Prefer TLS or a Unix socket where available. |
+| `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL` | `boolean` | disabled for apps; enabled for tests | Allow mysql2 to retrieve the server RSA key over an unencrypted TCP connection. Tests enable this by default. Set to `1` or `true` to opt in for an app; accepted values are `true`, `false`, `1`, `0`, or empty. Other values fail configuration loading. Prefer TLS or a Unix socket where available. |
 
 ### PostgreSQL
 

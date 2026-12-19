@@ -15,6 +15,7 @@ export class BaseAppConfig {
     MYSQL_CONNECTION_LIMIT?: number;
     MYSQL_MIN_IDLE_CONNECTIONS?: number;
     MYSQL_IDLE_TIMEOUT_SECONDS?: number;
+    MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL?: boolean;
 
     PG_HOST?: string;
     PG_PORT?: number;

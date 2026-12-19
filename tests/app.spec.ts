@@ -126,12 +126,27 @@ describe('config loader', () => {
         writeFileSync('.env.test', 'FEATURE_ENABLED=true\nLIMIT=12\nNAME=file\n');
         process.env.APP_ENV = 'test';
         process.env.NAME = 'process';
+        process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL = '0';
 
         const config = new ConfigLoader(AppConfig, { LIMIT: 3 }).load();
         assert.equal(config.APP_ENV, 'test');
         assert.equal(config.FEATURE_ENABLED, true);
         assert.equal(config.LIMIT, 12);
         assert.equal(config.NAME, 'process');
+        assert.equal(config.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL, false);
+
+        for (const [value, expected] of [
+            ['true', true],
+            ['1', true],
+            ['false', false],
+            ['', false]
+        ] as const) {
+            process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL = value;
+            assert.equal(new ConfigLoader(AppConfig).load().MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL, expected);
+        }
+
+        process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL = 'yes';
+        assert.throws(() => new ConfigLoader(AppConfig).load(), /MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL must be true, false, 1, 0, or empty/);
     });
 
     it('coerces environment values for unannotated primitive defaults', () => {

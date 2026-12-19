@@ -34,7 +34,7 @@ export class ConfigLoader<C extends object> {
         for (const prop of reflection.getProperties()) {
             const key = String(prop.name);
             if (key in loaded) {
-                (config as Record<string, unknown>)[key] = coerceConfigValue(loaded[key], prop.getType());
+                (config as Record<string, unknown>)[key] = coerceConfigValue(loaded[key], prop.getType(), key);
             }
         }
 
@@ -81,15 +81,22 @@ function matchesEnvironmentKey(pattern: RegExp, key: string): boolean {
     return new RegExp(pattern.source, pattern.flags).test(key);
 }
 
-function coerceConfigValue(value: string, type: Type): unknown {
+function coerceConfigValue(value: string, type: Type, key: string): unknown {
     const concrete = unwrapOptional(type);
     if (concrete.kind === ReflectionKind.number) return Number(value);
-    if (concrete.kind === ReflectionKind.boolean) return value === '1' || value === 'true';
+    if (concrete.kind === ReflectionKind.boolean) return coerceBooleanConfigValue(value, key);
     if (concrete.kind === ReflectionKind.literal) {
         if (typeof concrete.literal === 'number') return Number(value);
-        if (typeof concrete.literal === 'boolean') return value === '1' || value === 'true';
+        if (typeof concrete.literal === 'boolean') return coerceBooleanConfigValue(value, key);
     }
     return value;
+}
+
+function coerceBooleanConfigValue(value: string, key: string): boolean {
+    const normalized = value.toLowerCase();
+    if (normalized === '1' || normalized === 'true') return true;
+    if (normalized === '' || normalized === '0' || normalized === 'false') return false;
+    throw new Error(`Invalid configuration: ${key} must be true, false, 1, 0, or empty`);
 }
 
 function unwrapOptional(type: Type): Type {
