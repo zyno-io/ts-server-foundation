@@ -2,7 +2,9 @@ import { isNativeError } from 'node:util/types';
 
 import { captureException } from '@sentry/node';
 
+import type { BaseAppConfig } from '../../app/config';
 import { isTestEnvironment } from '../../app/const';
+import { getCurrentApp } from '../../app/current';
 import { Env } from '../../env';
 import { getTraceContext } from '../../telemetry/otel/helpers';
 import { isSentryInstalled } from '../../telemetry/sentry';
@@ -88,8 +90,12 @@ export function reportError(level: number, err: Error, context: IErrorContext): 
 async function sendSlackAlertNotification(err: DecoratedError, context: IErrorContext): Promise<void> {
     try {
         const traceContext = getTraceContext();
-        const url = getSlackWebhookUrl();
+        const config = getSlackAlertConfig();
+        const url = config?.ALERTS_SLACK_WEBHOOK_URL ?? Env.ALERTS_SLACK_WEBHOOK_URL;
         if (!url) return;
+
+        const env = config?.APP_ENV ?? Env.APP_ENV;
+        const prefix = env && env !== 'production' ? `[${env}] ` : '';
 
         await fetch(url, {
             method: 'POST',
@@ -97,7 +103,10 @@ async function sendSlackAlertNotification(err: DecoratedError, context: IErrorCo
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-                text: compact([`:rotating_light: *${err.message}*`, getCauseMessage(err.cause) && `cause: ${getCauseMessage(err.cause)}`]).join('\n'),
+                text: compact([
+                    `${prefix}:rotating_light: *${err.message}*`,
+                    getCauseMessage(err.cause) && `cause: ${getCauseMessage(err.cause)}`
+                ]).join('\n'),
                 attachments: [
                     {
                         color: 'danger',
@@ -142,16 +151,11 @@ async function sendSlackAlertNotification(err: DecoratedError, context: IErrorCo
     }
 }
 
-function getSlackWebhookUrl(): string | undefined {
+function getSlackAlertConfig(): BaseAppConfig | undefined {
     try {
-        // Lazy require avoids a load-time cycle through app -> services -> logger -> error.
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { getCurrentApp } = require('../../app/base') as {
-            getCurrentApp: () => { config?: { ALERTS_SLACK_WEBHOOK_URL?: string } };
-        };
-        return getCurrentApp().config?.ALERTS_SLACK_WEBHOOK_URL ?? Env.ALERTS_SLACK_WEBHOOK_URL;
+        return getCurrentApp().config;
     } catch {
-        return Env.ALERTS_SLACK_WEBHOOK_URL;
+        return undefined;
     }
 }
 

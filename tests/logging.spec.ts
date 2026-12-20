@@ -1,5 +1,7 @@
 import createDebug from 'debug';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { afterEach, describe, it, mock } from 'node:test';
 
 import {
@@ -103,6 +105,50 @@ describe('logging contracts', () => {
         );
         assert.deepStrictEqual(entries.at(-1)?.data, { persistent: true });
     });
+
+    for (const { name, appEnv, loadedAppEnv, prefix } of [
+        { name: 'production', appEnv: 'production', prefix: '' },
+        { name: 'non-production', appEnv: 'uat', prefix: '[uat] ' },
+        { name: 'an unset environment', prefix: '' },
+        { name: 'an initialized app', appEnv: 'production', loadedAppEnv: 'staging', prefix: '[staging] ' }
+    ]) {
+        it(`formats the Slack alert text for ${name}`, () => {
+            const result = spawnSync(
+                process.execPath,
+                [
+                    '-e',
+                    `
+                    const { createApp, createLogger, Env, setLogSink } = require(${JSON.stringify(join(__dirname, '../src'))});
+                    setLogSink(() => {});
+                    globalThis.fetch = async (_url, { body }) => {
+                        process.stdout.write(body);
+                        return new Response('ok');
+                    };
+                    const loadedAppEnv = ${JSON.stringify(loadedAppEnv)};
+                    if (loadedAppEnv) {
+                        const originalAppEnv = Env.APP_ENV;
+                        Env.APP_ENV = loadedAppEnv;
+                        createApp({});
+                        Env.APP_ENV = originalAppEnv;
+                    }
+                    createLogger('AlertScope').alert('page operator', new Error('service failed'));
+                    `
+                ],
+                {
+                    encoding: 'utf8',
+                    env: {
+                        ...process.env,
+                        APP_ENV: appEnv,
+                        NODE_ENV: appEnv ? 'production' : undefined,
+                        ALERTS_SLACK_WEBHOOK_URL: 'https://hooks.slack.test/services/logging-contract'
+                    }
+                }
+            );
+
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(JSON.parse(result.stdout).text, `${prefix}:rotating_light: *page operator*\ncause: service failed`);
+        });
+    }
 
     it('does not send Slack notifications for alert-level reports in test environments', async () => {
         const fetchMock = mock.method(globalThis, 'fetch', async () => new Response('ok'));
