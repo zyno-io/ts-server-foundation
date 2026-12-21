@@ -1,6 +1,9 @@
 import type { PoolOptions } from 'mysql2/promise';
 import type { PoolConfig } from 'pg';
 
+import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
+
 import { BaseAppConfig } from '../app/config';
 import { ConfigLoader } from '../app/config-loader';
 import { getAppConfig } from '../app/resolver';
@@ -120,6 +123,7 @@ function resolveMySQLInput(config: MySQLDatabaseConfig | MySQLPoolLike): {
             idleTimeout: (appConfig.MYSQL_IDLE_TIMEOUT_SECONDS ?? (production ? 60 : 5)) * 1000,
             allowPublicKeyRetrieval: appConfig.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL ?? appConfig.APP_ENV === 'test',
             ...poolConfig,
+            ssl: poolConfig.ssl === undefined ? resolveMySQLTLS(appConfig, poolConfig) : poolConfig.ssl,
             ...(testDatabaseName ? { database: testDatabaseName } : {})
         },
         options: { enableLocksTable, lockTableName, retryDeadlocks }
@@ -135,7 +139,6 @@ function resolvePostgresInput(config: PostgresDatabaseConfig | PgPoolLike): {
     const appConfig = readAppConfig();
     const production = appConfig.APP_ENV === 'production';
     const { enableLocksTable: _enableLocksTable, lockTableName, retryDeadlocks: _retryDeadlocks, ...poolConfig } = config;
-    const ssl = appConfig.PG_SSL ? { rejectUnauthorized: appConfig.PG_SSL_REJECT_UNAUTHORIZED ?? true } : undefined;
     const testDatabaseName = appConfig.APP_ENV === 'test' ? Env.TSF_TEST_DATABASE_NAME : undefined;
 
     return {
@@ -145,14 +148,50 @@ function resolvePostgresInput(config: PostgresDatabaseConfig | PgPoolLike): {
             user: appConfig.PG_USER,
             password: appConfig.PG_PASSWORD_SECRET,
             database: appConfig.PG_DATABASE,
-            ssl,
             max: appConfig.PG_CONNECTION_LIMIT ?? (production ? 10 : 5),
             idleTimeoutMillis: (appConfig.PG_IDLE_TIMEOUT_SECONDS ?? (production ? 60 : 5)) * 1000,
             ...poolConfig,
+            ssl: poolConfig.ssl === undefined ? resolvePostgresTLS(appConfig, poolConfig) : poolConfig.ssl,
             ...(testDatabaseName ? { database: testDatabaseName } : {})
         },
         options: { lockTableName }
     };
+}
+
+function resolveMySQLTLS(appConfig: BaseAppConfig, poolConfig: PoolOptions): PoolOptions['ssl'] {
+    const ssl = readDatabaseTLS(appConfig, 'MYSQL');
+    if (!ssl) return undefined;
+    const host = poolConfig.host ?? appConfig.MYSQL_HOST ?? 'localhost';
+    // mysql2 uses the DNS hostname for its explicit certificate identity check.
+    if (poolConfig.socketPath || isIP(host)) {
+        throw new Error('MySQL TLS requires a DNS hostname for server identity verification');
+    }
+    return { ...ssl, verifyIdentity: true, rejectUnauthorized: true };
+}
+
+function resolvePostgresTLS(appConfig: BaseAppConfig, poolConfig: PoolConfig): PoolConfig['ssl'] {
+    if (appConfig.PG_SSL_CA_FILE !== undefined) {
+        if (appConfig.PG_SSL_REJECT_UNAUTHORIZED === false) {
+            throw new Error('PG_SSL_CA_FILE requires PostgreSQL server certificate verification');
+        }
+        if (poolConfig.connectionString) {
+            const params = new URL(poolConfig.connectionString).searchParams;
+            if (['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert'].some(key => params.has(key))) {
+                throw new Error('PG_SSL_CA_FILE cannot be combined with SSL options in a PostgreSQL connection string');
+            }
+        }
+    }
+
+    const ssl = readDatabaseTLS(appConfig, 'PG');
+    return ssl && { ...ssl, rejectUnauthorized: appConfig.PG_SSL_REJECT_UNAUTHORIZED ?? true };
+}
+
+function readDatabaseTLS(appConfig: BaseAppConfig, database: 'MYSQL' | 'PG'): { ca?: Buffer } | undefined {
+    const enabled = appConfig[`${database}_SSL`];
+    const caFile = appConfig[`${database}_SSL_CA_FILE`];
+    if (caFile === undefined) return enabled ? {} : undefined;
+    if (enabled === false) throw new Error(`${database}_SSL_CA_FILE requires ${database}_SSL to be enabled`);
+    return { ca: readFileSync(caFile) };
 }
 
 function readAppConfig(): BaseAppConfig {

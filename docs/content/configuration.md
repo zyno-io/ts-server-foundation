@@ -88,10 +88,14 @@ const app = createApp({
 | `MYSQL_USER`                       | `string`  | unset                                |
 | `MYSQL_PASSWORD_SECRET`            | `string`  | unset                                |
 | `MYSQL_DATABASE`                   | `string`  | unset                                |
+| `MYSQL_SSL`                        | `boolean` | unset                                |
+| `MYSQL_SSL_CA_FILE`                | `string`  | unset                                |
 | `MYSQL_CONNECTION_LIMIT`           | `number`  | 10 production, 5 development/test    |
 | `MYSQL_MIN_IDLE_CONNECTIONS`       | `number`  | unset                                |
 | `MYSQL_IDLE_TIMEOUT_SECONDS`       | `number`  | 60 production, 5 development/test    |
 | `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL` | `boolean` | disabled for apps; enabled for tests | Allow mysql2 to retrieve the server RSA key over an unencrypted TCP connection. Tests enable this by default. Set to `1` or `true` to opt in for an app; accepted values are `true`, `false`, `1`, `0`, or empty. Other values fail configuration loading. Prefer TLS or a Unix socket where available. |
+
+Set `MYSQL_SSL=true` to require TLS with certificate and hostname verification. Use a DNS hostname in `MYSQL_HOST`. Set `MYSQL_SSL_CA_FILE` to a PEM CA bundle for a private CA. Setting the path also enables TLS when `MYSQL_SSL` is unset. Node's default trust store is used when the path is unset.
 
 ### PostgreSQL
 
@@ -104,9 +108,14 @@ const app = createApp({
 | `PG_DATABASE`                | `string`  | unset                             |
 | `PG_SCHEMA`                  | `string`  | unset                             |
 | `PG_SSL`                     | `boolean` | unset                             |
+| `PG_SSL_CA_FILE`             | `string`  | unset                             |
 | `PG_SSL_REJECT_UNAUTHORIZED` | `boolean` | unset                             |
 | `PG_CONNECTION_LIMIT`        | `number`  | 10 production, 5 development/test |
 | `PG_IDLE_TIMEOUT_SECONDS`    | `number`  | 60 production, 5 development/test |
+
+Set `PG_SSL=true` to enable TLS. Server certificate verification defaults to enabled. Set `PG_SSL_CA_FILE` to a PEM CA bundle for a private CA. Setting the path also enables TLS when `PG_SSL` is unset. With a CA file configured, leave certificate verification enabled and omit SSL parameters from the PostgreSQL connection string.
+
+An explicit driver `ssl` option passed to either database factory takes precedence over these settings.
 
 ### Authentication
 
