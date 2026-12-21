@@ -12,6 +12,8 @@ export class BaseAppConfig {
     MYSQL_USER?: string;
     MYSQL_PASSWORD_SECRET?: string;
     MYSQL_DATABASE?: string;
+    MYSQL_SSL?: boolean;
+    MYSQL_SSL_CA_FILE?: string;
     MYSQL_CONNECTION_LIMIT?: number;
     MYSQL_MIN_IDLE_CONNECTIONS?: number;
     MYSQL_IDLE_TIMEOUT_SECONDS?: number;
@@ -24,6 +26,7 @@ export class BaseAppConfig {
     PG_DATABASE?: string;
     PG_SCHEMA?: string;
     PG_SSL?: boolean;
+    PG_SSL_CA_FILE?: string;
     PG_SSL_REJECT_UNAUTHORIZED?: boolean;
     PG_CONNECTION_LIMIT?: number;
     PG_IDLE_TIMEOUT_SECONDS?: number;
