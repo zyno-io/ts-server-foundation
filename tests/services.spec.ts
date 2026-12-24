@@ -426,6 +426,35 @@ describe('services', () => {
         assert.equal(prepared.subject, '[test] Welcome');
     });
 
+    it('keeps mail addresses intact whatever the display name contains', () => {
+        process.env.APP_ENV = 'test';
+        const app = createApp({ defaultConfig: { MAIL_FROM: 'noreply@example.com', MAIL_PROVIDER: 'smtp' } });
+        const mail = app.get(MailService);
+        const parseAddresses: (value: string) => unknown = requireFromTest('nodemailer/lib/addressparser');
+        const names = [
+            ['3/4" Pipe Co', '3/4" Pipe Co'],
+            ['The "Best" Pizza', 'The "Best" Pizza'],
+            ['Trailing\\', 'Trailing\\'],
+            ['x" <evil@example.org>, "y', 'x" <evil@example.org>, "y'],
+            ['Café, Inc.', 'Café, Inc.'],
+            ['Two\r\nLines', 'Two Lines']
+        ];
+
+        for (const [name, expected] of names) {
+            const address = 'someone@example.com';
+            const prepared = mail.prepare({
+                from: { name, address },
+                to: { name, address },
+                replyTo: { name, address },
+                subject: 'Hello',
+                message: '<p>Hello</p>'
+            });
+            assert.deepEqual(parseAddresses(prepared.from), [{ name: `${expected} (test)`, address }]);
+            assert.deepEqual(parseAddresses(prepared.to), [{ name: expected, address }]);
+            assert.deepEqual(parseAddresses(prepared.replyTo!), [{ name: expected, address }]);
+        }
+    });
+
     it('sends Postmark mail over HTTPS to the configured host and defaults to Postmark', async t => {
         const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json({ MessageID: 'message-id' }));
         const message = {
