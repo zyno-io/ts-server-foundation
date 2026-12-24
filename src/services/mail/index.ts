@@ -85,15 +85,13 @@ export class MailService {
 
     prepare(params: MessageProperties): PreparedMessageProperties {
         const fromName = params.from?.name || this.config.MAIL_FROM_NAME;
-        const fromAddressPrefix = fromName ? `"${fromName}${getSenderSuffix(this.config.APP_ENV)}" ` : '';
+        const fromDisplayName = fromName ? `${fromName}${getSenderSuffix(this.config.APP_ENV)}` : undefined;
         const fromAddress = params.from?.address || this.config.MAIL_FROM;
-        const replyToPrefix = params.replyTo?.name ? `"${params.replyTo.name}" ` : '';
-        const toAddressPrefix = params.to.name ? `"${params.to.name}" ` : '';
         return {
             ...params,
-            from: `${fromAddressPrefix}<${fromAddress}>`,
-            to: `${toAddressPrefix}<${params.to.address}>`,
-            replyTo: params.replyTo ? `${replyToPrefix}<${params.replyTo.address}>` : undefined,
+            from: formatMailbox(fromDisplayName, fromAddress),
+            to: formatMailbox(params.to.name, params.to.address),
+            replyTo: params.replyTo ? formatMailbox(params.replyTo.name, params.replyTo.address) : undefined,
             subject: `${getSubjectPrefix(this.config.APP_ENV)}${params.subject}`
         };
     }
@@ -114,6 +112,13 @@ export class MailService {
             throw toError('Failed to send email', err);
         }
     }
+}
+
+/** Formats a mailbox with the name as an RFC 5322 quoted string, so no name can alter the address. */
+function formatMailbox(name: string | undefined, address: string | undefined): string {
+    if (!name) return `<${address}>`;
+    const escapedName = name.replace(/[\r\n]+/g, ' ').replace(/["\\]/g, '\\$&');
+    return `"${escapedName}" <${address}>`;
 }
 
 function getSenderSuffix(appEnv: string): string {

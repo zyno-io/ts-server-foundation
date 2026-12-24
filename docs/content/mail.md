@@ -128,6 +128,8 @@ class WelcomeEmail extends MailTemplate<{ name: string; loginUrl: string }> {
 | `plainMessage` | `string`                                 | No       | Plain text body                  |
 | `attachments`  | `{ name, content, contentType, cid? }[]` | No       | File attachments                 |
 
+Names can contain any characters. Quotes and backslashes are escaped, and line breaks become spaces.
+
 ### `TemplateMessageProperties<T>`
 
 | Property   | Type                                 | Required | Description    |
