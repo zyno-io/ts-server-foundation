@@ -113,6 +113,18 @@ HTTP context is connected to TSF request handling so request logs and Sentry eve
 
 When TSF installs a meter provider, it also registers Node runtime metrics. The Prometheus output includes heap usage and capacity (`nodejs_heap_size_used_bytes`, `nodejs_heap_size_total_bytes`), resident memory (`process_resident_memory_bytes`), external memory, GC, event-loop latency, CPU time, handles, and heap-space gauges.
 
+### MySQL connection pools
+
+TSF-created MySQL pools report OpenTelemetry metrics for used and idle
+connections, the effective connection limit and pending checkouts. The wait
+histogram measures checkout attempts, including failed attempts and opening a
+new connection. The use histogram measures the time from a successful checkout
+until release or destruction, including a transaction or scoped connection's
+full lease. Pool metrics use the database class name, falling back to the
+configured database name, and follow the existing OTLP and Prometheus
+configuration. An unlimited pool omits the limit series. Caller-supplied pools
+retain their own instrumentation.
+
 ## Metrics Endpoint
 
 When enabled, `createApp()` registers:

@@ -51,7 +51,7 @@ export function createMySQLDatabase(config: MySQLDatabaseConfig | MySQLPoolLike 
     return class extends BaseDatabase {
         constructor() {
             const { driverInput, options } = resolveMySQLInput(config);
-            super(new MySQLDriver(driverInput), entities, options);
+            super(new MySQLDriver(driverInput, new.target.name || undefined), entities, options);
         }
     };
 }
