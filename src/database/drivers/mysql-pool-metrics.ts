@@ -6,30 +6,24 @@ import type { Pool } from 'mysql2/promise';
 
 import { metrics } from '@opentelemetry/api';
 
+import { createPoolDurationMetrics } from './pool-duration-metrics';
+
 export class MySQLPoolMetrics {
     private readonly idle = new Set<PoolConnection>();
     private readonly used = new WeakMap<object, number>();
     private usedCount = 0;
     private pendingCount = 0;
-    private readonly attributes: { 'db.client.connection.pool.name': string };
-    private readonly waitTime;
-    private readonly useTime;
+    private readonly attributes: { 'db.client.connection.pool.name': string; 'db.system.name': 'mysql' };
+    private readonly durations;
     private readonly unregister: () => void;
 
     constructor(pool: Pool, name: string, limit: number) {
-        this.attributes = { 'db.client.connection.pool.name': name };
+        this.attributes = { 'db.client.connection.pool.name': name, 'db.system.name': 'mysql' };
         const meter = metrics.getMeter('tsf.database.mysql');
         const count = meter.createObservableUpDownCounter('db.client.connection.count', { unit: '{connection}' });
         const capacity = meter.createObservableUpDownCounter('db.client.connection.limit', { unit: '{connection}' });
         const pending = meter.createObservableUpDownCounter('db.client.connection.pending_requests', { unit: '{request}' });
-        this.waitTime = meter.createHistogram('db.client.connection.wait_time', {
-            unit: 's',
-            advice: { explicitBucketBoundaries: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10] }
-        });
-        this.useTime = meter.createHistogram('db.client.connection.use_time', {
-            unit: 's',
-            advice: { explicitBucketBoundaries: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10] }
-        });
+        this.durations = createPoolDurationMetrics(meter, name, 'mysql');
 
         const removeIdle = (connection: PoolConnection) => {
             this.idle.delete(connection);
@@ -76,7 +70,7 @@ export class MySQLPoolMetrics {
             return connection;
         } finally {
             this.pendingCount--;
-            this.waitTime.record((performance.now() - started) / 1000, this.attributes);
+            this.durations.recordWait(started);
         }
     }
 
@@ -85,7 +79,7 @@ export class MySQLPoolMetrics {
         if (started === undefined) return;
         this.used.delete(connection);
         this.usedCount--;
-        this.useTime.record((performance.now() - started) / 1000, this.attributes);
+        this.durations.recordUse(started);
     }
 
     close(): void {
