@@ -3,6 +3,7 @@ import { createPool, PoolOptions } from 'mysql2/promise';
 import type { RenderedSql } from '../sql';
 import type { DatabaseDriver, DatabaseExecuteOptions, DriverConnection, ExecuteResult, QueryResult } from '../driver';
 import { registerMySQLCleanup } from './mysql-lifecycle';
+import { MySQLPoolMetrics } from './mysql-pool-metrics';
 
 import {
     isMySQLDeadlockError,
@@ -30,18 +31,23 @@ export interface MySQLConnectionLike {
 
 export class MySQLDriver implements DatabaseDriver {
     readonly dialect = 'mysql' as const;
-    private pool: MySQLPoolLike;
+    private readonly pool: MySQLPoolLike;
+    private readonly poolMetrics?: MySQLPoolMetrics;
     private readonly unregisterCleanup: () => void;
     private closing?: Promise<void>;
 
-    constructor(configOrPool: PoolOptions | MySQLPoolLike) {
-        this.pool = isMySQLPoolLike(configOrPool)
-            ? configOrPool
-            : (createPool({
-                  decimalNumbers: true,
-                  ...configOrPool,
-                  timezone: configOrPool.timezone ?? 'Z'
-              }) as unknown as MySQLPoolLike);
+    constructor(configOrPool: PoolOptions | MySQLPoolLike, poolName?: string) {
+        if (isMySQLPoolLike(configOrPool)) {
+            this.pool = configOrPool;
+        } else {
+            const pool = createPool({
+                decimalNumbers: true,
+                ...configOrPool,
+                timezone: configOrPool.timezone ?? 'Z'
+            });
+            this.pool = pool as unknown as MySQLPoolLike;
+            this.poolMetrics = new MySQLPoolMetrics(pool, poolName ?? configOrPool.database ?? 'mysql', configOrPool.connectionLimit ?? 10);
+        }
         this.unregisterCleanup = registerMySQLCleanup(() => this.close());
     }
 
@@ -53,18 +59,21 @@ export class MySQLDriver implements DatabaseDriver {
     async close(): Promise<void> {
         this.closing ??= Promise.resolve()
             .then(() => this.pool.end())
-            .finally(() => this.unregisterCleanup());
+            .finally(() => {
+                this.poolMetrics?.close();
+                this.unregisterCleanup();
+            });
         await this.closing;
     }
 
     async acquire(): Promise<DriverConnection> {
         const connection = await retryMySQL(() => this.acquireRaw(), isRetryableMySQLAcquisitionError);
-        return new MySQLConnection(connection, () => this.acquireRaw());
+        return new MySQLConnection(connection, () => this.acquireRaw(), this.poolMetrics);
     }
 
     private acquireRaw(): Promise<MySQLConnectionLike> {
         if (this.closing) throw new Error('MySQL pool is closed');
-        return this.pool.getConnection();
+        return this.poolMetrics ? this.poolMetrics.checkout(() => this.pool.getConnection()) : this.pool.getConnection();
     }
 }
 
@@ -80,7 +89,8 @@ class MySQLConnection implements DriverConnection {
 
     constructor(
         private connection: MySQLConnectionLike | undefined,
-        private readonly acquire: () => Promise<MySQLConnectionLike>
+        private readonly acquire: () => Promise<MySQLConnectionLike>,
+        private readonly poolMetrics?: MySQLPoolMetrics
     ) {}
 
     async query<T = Record<string, unknown>>(query: RenderedSql): Promise<QueryResult<T>> {
@@ -145,8 +155,13 @@ class MySQLConnection implements DriverConnection {
     async release(): Promise<void> {
         if (this.released) return;
         this.released = true;
-        await this.connection?.release();
-        this.connection = undefined;
+        const connection = this.connection;
+        try {
+            await connection?.release();
+        } finally {
+            if (connection) this.poolMetrics?.returned(connection);
+            this.connection = undefined;
+        }
     }
 
     private getConnection(): MySQLConnectionLike {
@@ -223,8 +238,13 @@ class MySQLConnection implements DriverConnection {
                     retryable = canReplace && ((rejected && replayRejection) || (disconnected && (replayLostResponse || !sent)));
                     if (disconnected || rejected) {
                         if (this.connection?.destroy) {
-                            this.connection.destroy();
-                            this.connection = undefined;
+                            const connection = this.connection;
+                            try {
+                                connection.destroy?.();
+                            } finally {
+                                this.poolMetrics?.returned(connection);
+                                this.connection = undefined;
+                            }
                         }
                         if (!retryable) this.failure = error;
                     }

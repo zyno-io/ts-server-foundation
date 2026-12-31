@@ -3,6 +3,9 @@ import { EventEmitter, once } from 'node:events';
 import { createServer, Socket } from 'node:net';
 import { it, TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+
+import { metrics } from '@opentelemetry/api';
+import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { Pool } from 'pg';
 
 import { PgClientLike, PostgresDriver } from '../src/database/drivers/postgres';
@@ -153,4 +156,74 @@ it('passes the recorded client error to destructive release for custom pools', a
     await connection.release();
     assert.equal(releasedWith, error);
     await driver.close();
+});
+
+function collectPoolMeasurements(t: TestContext) {
+    const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+    const provider = new MeterProvider({
+        readers: [new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 60000 })]
+    });
+    metrics.setGlobalMeterProvider(provider);
+    t.after(async () => {
+        await provider.shutdown();
+        metrics.disable();
+    });
+    return async () => {
+        exporter.reset();
+        await provider.forceFlush();
+        return exporter.getMetrics().flatMap(result => result.scopeMetrics.flatMap(scope => scope.metrics));
+    };
+}
+
+it('measures PostgreSQL checkout wait and hold time across leases of the same client', async t => {
+    const collect = collectPoolMeasurements(t);
+    const { pool, driver } = await fixture(t);
+    const first = await driver.acquire();
+    const queued = driver.acquire();
+    const waitingCount = pool.waitingCount;
+    const whileQueued = await collect();
+    await first.release();
+    const second = await queued;
+    await second.release();
+
+    assert.equal(waitingCount, 1);
+    for (const name of ['limit', 'pending_requests']) {
+        const metric = whileQueued.find(result => result.descriptor.name === `db.client.connection.${name}`);
+        assert.equal(metric?.dataPoints[0]?.value, 1);
+    }
+    const counts = whileQueued.find(result => result.descriptor.name === 'db.client.connection.count');
+    assert.deepEqual(Object.fromEntries(counts?.dataPoints.map(point => [point.attributes['db.client.connection.state'], point.value]) ?? []), {
+        idle: 0,
+        used: 1
+    });
+    assert.equal(Reflect.get(first, 'client'), Reflect.get(second, 'client'));
+
+    const results = await collect();
+    for (const name of ['wait_time', 'use_time']) {
+        const metric = results.find(result => result.descriptor.name === `db.client.connection.${name}`);
+        const point = metric?.dataPoints[0];
+        assert(point && typeof point.value === 'object' && 'count' in point.value);
+        assert.equal(point.value.count, 2);
+        assert.deepEqual(point.attributes, {
+            'db.client.connection.pool.name': `127.0.0.1:${pool.options.port}/test`,
+            'db.system.name': 'postgresql'
+        });
+    }
+    const pending = results.find(result => result.descriptor.name === 'db.client.connection.pending_requests');
+    assert.equal(pending?.dataPoints[0]?.value, 0);
+});
+
+it('measures failed PostgreSQL checkout without recording a hold', async t => {
+    const collect = collectPoolMeasurements(t);
+    const { driver } = await fixture(t, true);
+    await assert.rejects(driver.acquire(), /timeout/);
+    const results = await collect();
+    const waits = results.find(result => result.descriptor.name === 'db.client.connection.wait_time');
+    const point = waits?.dataPoints[0];
+    assert(point && typeof point.value === 'object' && 'count' in point.value);
+    assert.equal(point.value.count, 1);
+    assert.equal(
+        results.some(result => result.descriptor.name === 'db.client.connection.use_time'),
+        false
+    );
 });

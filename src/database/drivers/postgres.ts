@@ -5,6 +5,8 @@ import { createLogger } from '../../services/logger';
 import type { DatabaseDriver, DriverConnection, ExecuteResult, QueryResult } from '../driver';
 import type { RenderedSql } from '../sql';
 
+import { createPostgresPoolMetrics } from './postgres-pool-metrics';
+
 export interface PgPoolLike {
     connect(): Promise<PgClientLike>;
     end(): Promise<void>;
@@ -21,13 +23,21 @@ export interface PgClientLike {
 export class PostgresDriver implements DatabaseDriver {
     readonly dialect = 'postgres' as const;
     private pool: PgPoolLike;
+    private readonly poolMetrics?: ReturnType<typeof createPostgresPoolMetrics>;
     private logger = createLogger('PostgresDriver');
     private clientErrors = new WeakMap<PgClientLike, { error?: Error }>();
 
     constructor(configOrPool: PoolConfig | PgPoolLike) {
-        this.pool = isPgPoolLike(configOrPool)
-            ? configOrPool
-            : new Pool({ ...configOrPool, connectionTimeoutMillis: configOrPool.connectionTimeoutMillis ?? 5000 });
+        if (isPgPoolLike(configOrPool)) {
+            this.pool = configOrPool;
+        } else {
+            const pool = new Pool({ ...configOrPool, connectionTimeoutMillis: configOrPool.connectionTimeoutMillis ?? 5000 });
+            this.pool = pool;
+            // Match PgInstrumentation's pool name so its count and limit can be correlated with durations.
+            const { host, port, database } = configOrPool;
+            const name = `${host || 'unknown_host'}:${port || 'unknown_port'}/${database || 'unknown_database'}`;
+            this.poolMetrics = createPostgresPoolMetrics(pool, name);
+        }
         // pg-pool removes failed idle clients before forwarding their errors.
         this.pool.on?.('error', error => this.logConnectionError('pool', error));
         this.pool.on?.('connect', client => this.watchClient(client));
@@ -39,12 +49,21 @@ export class PostgresDriver implements DatabaseDriver {
     }
 
     async close(): Promise<void> {
-        await this.pool.end();
+        try {
+            await this.pool.end();
+        } finally {
+            this.poolMetrics?.close();
+        }
     }
 
     async acquire(): Promise<DriverConnection> {
-        const client = await this.pool.connect();
-        return new PostgresConnection(client, this.watchClient(client));
+        const started = this.poolMetrics && performance.now();
+        try {
+            const client = await this.pool.connect();
+            return new PostgresConnection(client, this.watchClient(client), this.poolMetrics);
+        } finally {
+            if (started !== undefined) this.poolMetrics?.recordWait(started);
+        }
     }
 
     private watchClient(client: PgClientLike): { error?: Error } {
@@ -69,10 +88,15 @@ export class PostgresDriver implements DatabaseDriver {
 }
 
 class PostgresConnection implements DriverConnection {
+    private leaseStarted?: number;
+
     constructor(
         private client: PgClientLike,
-        private state: { error?: Error }
-    ) {}
+        private state: { error?: Error },
+        private readonly durations?: Pick<ReturnType<typeof createPostgresPoolMetrics>, 'recordUse'>
+    ) {
+        if (durations) this.leaseStarted = performance.now();
+    }
 
     async query<T = Record<string, unknown>>(query: RenderedSql): Promise<QueryResult<T>> {
         const result = await this.client.query<T>(query.sql, query.bindings);
@@ -108,7 +132,14 @@ class PostgresConnection implements DriverConnection {
     }
 
     async release(): Promise<void> {
-        this.client.release(this.state.error);
+        try {
+            this.client.release(this.state.error);
+        } finally {
+            if (this.leaseStarted !== undefined) {
+                this.durations?.recordUse(this.leaseStarted);
+                this.leaseStarted = undefined;
+            }
+        }
     }
 }
 
